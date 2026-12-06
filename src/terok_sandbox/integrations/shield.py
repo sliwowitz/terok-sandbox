@@ -163,7 +163,7 @@ class ShieldManager:
       and a close silently dropped would leave a door open that reads as
       shut.  On a container launched under the switch shield itself
       refuses, since there is nothing to close;
-    * reads of the live ruleset (``state``, ``inspect``,
+    * reads of the live ruleset (``state``, ``inspect``, ``rules``,
       ``bypass_remaining``) and of the audit log (``harvest``) always run,
       for the same reason: such a container keeps its rules and its record;
     * file reads (``dns_tier``, ``rotation_risk``, ``container_short_id``)
@@ -594,6 +594,21 @@ class ShieldManager:
         container started before the switch was thrown keeps its live rules.
         """
         return self.shield.inspect(container)
+
+    def rules(self, container: str) -> str:
+        """The nft ruleset in force for a running container, as ``nft`` lists it.
+
+        The shield's whole table: its chains, and its sets with the addresses
+        they hold now — what the policy came to in the kernel, for an operator
+        asking why a destination is refused or reached.  Empty when the
+        container has no such table: it is stopped, or was launched with the
+        shield off.
+
+        Kill-switch: reads anyway, like
+        [`state`][terok_sandbox.integrations.shield.ShieldManager.state] — a
+        container started before the switch was thrown keeps its live rules.
+        """
+        return self.shield.rules(container)
 
     # ── Configuration probes ────────────────────────────
 

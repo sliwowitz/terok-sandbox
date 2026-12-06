@@ -860,6 +860,17 @@ def test_inspect_reads_the_live_ruleset_even_under_the_kill_switch(disabled: boo
     mock_shield.inspect.assert_called_once_with("ctr")
 
 
+@pytest.mark.parametrize("disabled", [False, True], ids=["enabled", "kill-switch"])
+def test_rules_lists_the_live_ruleset_even_under_the_kill_switch(disabled: bool) -> None:
+    """The listing is shield's own, handed back untouched; the switch does not stop the read."""
+    mock_shield = make_mock_shield()
+    mock_shield.rules.return_value = "table inet terok_shield {}"
+    manager = ShieldManager(MOCK_TASK_DIR, SandboxConfig(shield_disabled=disabled))
+    with patch.object(ShieldManager, "shield", new=mock_shield):
+        assert manager.rules("ctr") == "table inet terok_shield {}"
+    mock_shield.rules.assert_called_once_with("ctr")
+
+
 # ── File reads: no Shield wire-up, kill-switch or not ────────────────────
 
 
