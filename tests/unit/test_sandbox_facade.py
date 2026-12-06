@@ -438,6 +438,36 @@ class TestSandbox:
                 override=("api.foo.com",),
             )
 
+    def test_shield_reload_delegates_and_returns_the_posture(self) -> None:
+        """shield_reload maps the runtime, threads every tier and hands back ShieldManager.reload's answer."""
+        from terok_shield import ShieldRuntime, ShieldState
+
+        with patch("terok_sandbox.integrations.shield.ShieldManager") as Mgr:
+            Mgr.return_value.reload.return_value = ShieldState.UP
+            s = Sandbox()
+            held = s.shield_reload(
+                "ctr",
+                MOCK_TASK_DIR,
+                runtime="krun",
+                security_deny=("api.anthropic.com",),
+                provider_allow=("telemetry.example",),
+                project_allow=("github.com",),
+                override=("api.foo.com",),
+            )
+            assert held is ShieldState.UP
+            Mgr.assert_called_once_with(
+                MOCK_TASK_DIR,
+                s.config,
+                runtime=ShieldRuntime.KRUN,
+            )
+            Mgr.return_value.reload.assert_called_once_with(
+                "ctr",
+                security_deny=("api.anthropic.com",),
+                provider_allow=("telemetry.example",),
+                project_allow=("github.com",),
+                override=("api.foo.com",),
+            )
+
     def test_build_cmd_threads_projection_from_runspec(self) -> None:
         """A RunSpec's egress projection reaches pre_start_args during command assembly."""
         spec = _make_spec(

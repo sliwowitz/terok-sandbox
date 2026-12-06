@@ -350,6 +350,41 @@ def test_disabled_refresh_is_noop_with_warning() -> None:
     mock_shield.refresh.assert_not_called()
 
 
+def test_reload_threads_tiers_into_shield_and_returns_the_posture_kept() -> None:
+    """ShieldManager.reload hands the current tiers to Shield.reload and passes its answer back."""
+    mock_shield = make_mock_shield()
+    mock_shield.reload.return_value = ShieldState.DOWN
+    manager = ShieldManager(MOCK_TASK_DIR, SandboxConfig())
+    with patch.object(ShieldManager, "shield", new=mock_shield):
+        held = manager.reload(
+            "ctr",
+            security_deny=("api.anthropic.com",),
+            provider_allow=("telemetry.example",),
+            project_allow=("github.com",),
+            override=("api.foo.com",),
+        )
+    assert held is ShieldState.DOWN
+    mock_shield.reload.assert_called_once_with(
+        "ctr",
+        security_deny=("api.anthropic.com",),
+        provider_allow=("telemetry.example",),
+        project_allow=("github.com",),
+        override=("api.foo.com",),
+    )
+
+
+def test_disabled_reload_refuses_instead_of_passing_for_one_made() -> None:
+    """The kill-switch refuses a reload: an operator's change is never dropped in silence."""
+    mock_shield = MagicMock(spec=Shield)
+    manager = ShieldManager(MOCK_TASK_DIR, SandboxConfig(shield_disabled=True))
+    with (
+        patch.object(ShieldManager, "shield", new=mock_shield),
+        pytest.raises(RuntimeError, match="no policy to reload"),
+    ):
+        manager.reload("ctr", project_allow=("github.com",))
+    mock_shield.reload.assert_not_called()
+
+
 def test_status_defaults() -> None:
     """Status reflects the default configured shield state."""
     assert ShieldManager(MOCK_TASK_DIR, SandboxConfig()).status() == {

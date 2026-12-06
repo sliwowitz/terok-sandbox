@@ -37,6 +37,7 @@ SHIELD_PROMOTION_VOCABULARY = (
     ("AllowResult", "terok_shield"),
     ("OverrideRevocation", "terok_shield"),
     ("SecurityTierRefusal", "terok_shield"),
+    ("validate_project_allow", "terok_shield"),
     ("validate_target", "terok_shield"),
     ("ShieldReading", "terok_shield"),
     ("ShieldState", "terok_shield"),

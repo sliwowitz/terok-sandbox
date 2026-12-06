@@ -62,6 +62,7 @@ from terok_shield import (
     ShieldState,  # noqa: F401 - re-exported
     recorded_container_id,
     recorded_rotation_risk,
+    validate_project_allow,  # noqa: F401 - re-exported; the rule a project allow obeys
     validate_target,  # noqa: F401 - re-exported for callers that keep host lists of their own
 )
 from terok_shield.container import (
@@ -152,8 +153,8 @@ class ShieldManager:
       (``pre_start``, ``refresh``, ``up``, ``down``) short-circuit —
       refusing would fail every launch; the environment probe
       (``check_environment``) answers from the configuration alone;
-    * changes an operator asks for that widen egress (``bypass``,
-      ``allow``, ``override``) refuse with [`RuntimeError`][RuntimeError] —
+    * changes an operator asks for that can widen egress (``bypass``,
+      ``allow``, ``override``, ``reload``) refuse with [`RuntimeError`][RuntimeError] —
       sandbox opens nothing while the switch is set, and a change silently
       dropped would read as one made;
     * changes that only narrow it (``bypass_off``, ``revoke_override``)
@@ -311,6 +312,49 @@ class ShieldManager:
             warnings.warn(_DISABLED_WARNING, stacklevel=2)
             return
         self.shield.refresh(
+            container,
+            security_deny=security_deny,
+            provider_allow=provider_allow,
+            project_allow=project_allow,
+            override=override,
+        )
+
+    def reload(
+        self,
+        container: str,
+        *,
+        security_deny: tuple[str, ...] = (),
+        provider_allow: tuple[str, ...] = (),
+        project_allow: tuple[str, ...] = (),
+        override: tuple[str, ...] = (),
+    ) -> ShieldState:
+        """Apply the orchestrator's current policy to the container now, in the posture it holds.
+
+        Same tier data and owns-and-clears semantics as
+        [`pre_start`][terok_sandbox.integrations.shield.ShieldManager.pre_start].
+        Shield authors the bundle as
+        [`refresh`][terok_sandbox.integrations.shield.ShieldManager.refresh]
+        does, with every name resolved again, and a running container takes
+        it at once: its ruleset is rebuilt from the bundle as what it was —
+        UP, DOWN or DISENGAGED — and its allow sets hold the seeds of the new
+        policy until the workload's next lookups.  So a reload gives a
+        running container what its next restart would: a live break-glass
+        override ends, the task's runtime overlay stays.
+
+        Returns the posture the container holds, which a reload never
+        changes; ``OFFLINE`` says the policy waits for the next start.
+
+        Kill-switch: refuses with [`RuntimeError`][RuntimeError] — an
+        operator's change, and one silently dropped would read as one made.
+
+        Raises:
+            RuntimeError: Sandbox's, when the kill-switch is set; shield's,
+                when the running ruleset is not one it recognises.
+            ValueError: When an entry carries a port shield would not enforce.
+        """
+        if self.disabled:
+            raise RuntimeError("shield is disabled — there is no policy to reload")
+        return self.shield.reload(
             container,
             security_deny=security_deny,
             provider_allow=provider_allow,
