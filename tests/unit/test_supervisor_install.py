@@ -162,6 +162,29 @@ def test_host_vault_stop_ignores_other_cgroups(install_env: dict[str, Path], gro
     run.assert_not_called()
 
 
+def test_host_vault_stop_needs_no_manager_without_consumers(install_env: dict[str, Path]) -> None:
+    """No cgroup entries means no host vault service, even without systemd installed."""
+    with patch("terok_sandbox.supervisor.install.find_host_tool") as discover:
+        assert stop_host_vault_services() == []
+    discover.assert_not_called()
+
+
+@pytest.mark.parametrize("error", [FileNotFoundError("process exited"), PermissionError("hidden")])
+def test_host_vault_stop_ignores_unreadable_process_cgroup(
+    install_env: dict[str, Path], error: OSError
+) -> None:
+    """Processes can exit or become unreadable between discovery and the cgroup read."""
+    process = install_env["proc"] / "123"
+    process.mkdir()
+    (process / "cgroup").write_text(_VAULT_CGROUP)
+    with (
+        patch.object(Path, "read_text", side_effect=error),
+        patch("terok_sandbox.supervisor.install.subprocess.run") as run,
+    ):
+        assert stop_host_vault_services() == []
+    run.assert_not_called()
+
+
 @pytest.mark.parametrize("returncode", [0, 1])
 def test_host_vault_stop_uses_explicit_unit_stop(
     install_env: dict[str, Path], returncode: int
@@ -199,8 +222,17 @@ def test_host_vault_stop_reports_missing_systemctl(install_env: dict[str, Path])
         assert "systemctl unavailable" in stop_host_vault_services()[0][1]
 
 
-def test_host_vault_stop_is_bounded(install_env: dict[str, Path]) -> None:
-    """An unresponsive manager produces an error instead of hanging panic."""
+@pytest.mark.parametrize(
+    "error, message",
+    [
+        (subprocess.TimeoutExpired("systemctl", 12), "timed out"),
+        (OSError("cannot execute"), "cannot execute"),
+    ],
+)
+def test_host_vault_stop_reports_manager_errors(
+    install_env: dict[str, Path], error: Exception, message: str
+) -> None:
+    """An unavailable or unresponsive manager reports failure rather than a false stop."""
     process = install_env["proc"] / "123"
     process.mkdir()
     (process / "cgroup").write_text(_VAULT_CGROUP)
@@ -208,10 +240,10 @@ def test_host_vault_stop_is_bounded(install_env: dict[str, Path]) -> None:
         patch("terok_sandbox.supervisor.install.find_host_tool", return_value="systemctl"),
         patch(
             "terok_sandbox.supervisor.install.subprocess.run",
-            side_effect=subprocess.TimeoutExpired("systemctl", 12),
+            side_effect=error,
         ),
     ):
-        assert "timed out" in stop_host_vault_services()[0][1]
+        assert message in stop_host_vault_services()[0][1]
 
 
 def test_host_vault_stop_ignores_other_users(install_env: dict[str, Path]) -> None:

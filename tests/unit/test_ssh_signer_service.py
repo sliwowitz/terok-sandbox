@@ -213,6 +213,66 @@ async def test_shutdown_closes_accepted_client_before_handler_is_scheduled(tmp_p
 
 
 @pytest.mark.asyncio
+async def test_shutdown_refuses_accept_callbacks_delivered_after_close(tmp_path, monkeypatch):
+    """An accept already queued by the loop cannot start a session during shutdown."""
+    monkeypatch.setattr(service, "_TokenDB", MagicMock())
+    loop = asyncio.get_running_loop()
+    handlers = {}
+    monkeypatch.setattr(
+        loop, "add_signal_handler", lambda sig, action: handlers.update({sig: action})
+    )
+    monkeypatch.setattr(loop, "remove_signal_handler", MagicMock())
+    writer = MagicMock()
+    handle = AsyncMock()
+    monkeypatch.setattr(service, "_handle_local_connection", handle)
+
+    async def bind(path, connected):
+        return MagicMock(close=lambda: connected(MagicMock(), writer), wait_closed=AsyncMock())
+
+    monkeypatch.setattr(service, "_bind_hardened_unix", bind)
+    monkeypatch.setattr(service, "_notify_ready", lambda: handlers[signal.SIGTERM]())
+    await service.serve_ssh({tmp_path / "agent.sock": _ROOT}, db_path="unused", passphrase="test")
+    writer.close.assert_called_once()
+    handle.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_failed_vault_open_never_binds_or_announces_readiness(tmp_path, monkeypatch):
+    """A failed vault startup restores signal handlers without exposing any listener."""
+    monkeypatch.setattr(
+        service, "_TokenDB", MagicMock(side_effect=RuntimeError("vault unavailable"))
+    )
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(loop, "add_signal_handler", MagicMock())
+    remove = MagicMock()
+    monkeypatch.setattr(loop, "remove_signal_handler", remove)
+    bind = AsyncMock()
+    ready = MagicMock()
+    monkeypatch.setattr(service, "_bind_hardened_unix", bind)
+    monkeypatch.setattr(service, "_notify_ready", ready)
+    with pytest.raises(RuntimeError, match="vault unavailable"):
+        await service.serve_ssh(
+            {tmp_path / "agent.sock": _ROOT}, db_path="unused", passphrase="test"
+        )
+    bind.assert_not_called()
+    ready.assert_not_called()
+    assert remove.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_failed_readiness_notification_releases_bound_socket(tmp_path, monkeypatch):
+    """A broken service-manager channel cannot leave a hidden signer serving keys."""
+    db = MagicMock()
+    monkeypatch.setattr(service, "_TokenDB", lambda *args, **kwargs: db)
+    monkeypatch.setattr(service, "_notify_ready", MagicMock(side_effect=OSError("notify failed")))
+    path = tmp_path / "agent.sock"
+    with pytest.raises(OSError, match="notify failed"):
+        await service.serve_ssh({path: _ROOT}, db_path="unused", passphrase="test")
+    assert not path.exists()
+    db.close.assert_called_once()
+
+
+@pytest.mark.asyncio
 async def test_existing_signer_socket_is_not_replaced(tmp_path, monkeypatch):
     """Starting the same listener twice cannot silently disconnect its first owner."""
     path = tmp_path / "agent.sock"
@@ -282,13 +342,14 @@ def test_listener_validation_rejects_duplicate_and_oversized_paths(tmp_path):
         service.parse_listeners([f"{_ROOT}={path}"], "%host")
 
 
-def test_readiness_notification_and_no_systemd_case(tmp_path, monkeypatch):
+@pytest.mark.parametrize("abstract", [False, True])
+def test_readiness_notification_and_no_systemd_case(tmp_path, monkeypatch, abstract):
     """Readiness uses the standard notification channel, never an extra daemon."""
     path = tmp_path / "notify.sock"
     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receiver:
-        receiver.bind(str(path))
+        receiver.bind(f"\0{path}" if abstract else str(path))
         receiver.settimeout(_TIMEOUT)
-        monkeypatch.setenv("NOTIFY_SOCKET", str(path))
+        monkeypatch.setenv("NOTIFY_SOCKET", f"@{path}" if abstract else str(path))
         service._notify_ready()
         assert receiver.recv(128) == b"READY=1"
     monkeypatch.delenv("NOTIFY_SOCKET")

@@ -13,6 +13,31 @@ from pathlib import Path
 import pytest
 
 from terok_sandbox.config import SandboxConfig
+from terok_sandbox.vault.store.db import InvalidScopeName
+from tests.constants import MOCK_BASE
+
+
+@pytest.mark.parametrize("scope", ["project", "project.task", "@application.target", "%host"])
+def test_local_signer_socket_path_accepts_scope_forms(scope: str) -> None:
+    """The per-scope path helper preserves valid names and checks the resulting address."""
+    cfg = SandboxConfig(runtime_dir=MOCK_BASE / "rt")
+    assert (
+        cfg.ssh_signer_local_socket_path(scope) == cfg.runtime_dir / f"ssh-agent-local-{scope}.sock"
+    )
+
+
+def test_local_signer_socket_path_rejects_long_address_not_valid_scope() -> None:
+    """A valid long scope needs an explicit short socket path instead of truncation."""
+    cfg = SandboxConfig(runtime_dir=MOCK_BASE / "rt")
+    with pytest.raises(ValueError, match="Unix socket path too long"):
+        cfg.ssh_signer_local_socket_path("@application." + "target" * 10)
+
+
+def test_local_signer_socket_path_rejects_unsafe_scope() -> None:
+    """The derived-path API cannot bypass the scope path-component guard."""
+    cfg = SandboxConfig(runtime_dir=MOCK_BASE / "rt")
+    with pytest.raises(InvalidScopeName):
+        cfg.ssh_signer_local_socket_path("../escape")
 
 
 @pytest.mark.parametrize("value", [False, True])
