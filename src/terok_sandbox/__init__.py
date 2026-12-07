@@ -156,6 +156,7 @@ _LAZY: dict[str, str] = {
     # Shield promotion vocabulary — grants, refusals, the harvest and how it classifies
     "AllowResult": "integrations.shield:AllowResult",
     "OverrideRevocation": "integrations.shield:OverrideRevocation",
+    "PrivateRangeRefusal": "integrations.shield:PrivateRangeRefusal",
     "SecurityTierRefusal": "integrations.shield:SecurityTierRefusal",
     "validate_project_allow": "integrations.shield:validate_project_allow",
     "validate_target": "integrations.shield:validate_target",
@@ -374,6 +375,7 @@ if TYPE_CHECKING:
         HarvestEntry,
         HarvestReport,
         OverrideRevocation,
+        PrivateRangeRefusal,
         RotationRisk,
         SecurityTierRefusal,
         ShieldAnnotations,
@@ -552,9 +554,11 @@ __all__ = [
     "resolve_container_shield_version",
     "resolve_container_state_dir",
     # Shield promotion vocabulary — what a grant returned, what the security
-    # tier refused, what a harvest found and the tier / remedy it classified by
+    # tier or the private-range reject refused, what a harvest found and the
+    # tier / remedy it classified by
     "AllowResult",
     "OverrideRevocation",
+    "PrivateRangeRefusal",
     "SecurityTierRefusal",
     "validate_project_allow",
     "validate_target",

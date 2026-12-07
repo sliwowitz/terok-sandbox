@@ -22,6 +22,7 @@ from terok_shield import (
     HarvestReport,
     NftNotFoundError,
     OverrideRevocation,
+    PrivateRangeRefusal,
     RotationRisk,
     SecurityTierRefusal,
     Shield,
@@ -47,6 +48,7 @@ from tests.constants import (
     FAKE_CONTAINER_ID,
     FAKE_CONTAINER_SHORT_ID,
     GATE_PORT,
+    LAN_HOST_IP,
     MOCK_BASE,
     MOCK_CONFIG_ROOT,
     MOCK_HOST_BIN,
@@ -769,12 +771,15 @@ def test_allow_delegates_and_returns_the_allow_result() -> None:
             SecurityTierRefusal(SECURITY_TIER_DOMAIN, entry=SECURITY_TIER_DOMAIN),
             id="security-tier-refusal",
         ),
+        pytest.param(
+            PrivateRangeRefusal(LAN_HOST_IP, address=LAN_HOST_IP), id="private-range-refusal"
+        ),
         pytest.param(ShieldNeedsSetup("wildcards need the live tier"), id="static-tier-wildcard"),
     ],
 )
 def test_allow_lets_shields_refusals_through_unchanged(error: Exception) -> None:
-    """The security tier's refusal reaches the caller as shield raised it — the very object,
-    so the promotion engine can name the entry that refused and offer the break-glass."""
+    """A refusal reaches the caller as shield raised it — the very object, so the promotion
+    engine can name the entry or the address that refused and offer the way through."""
     mock_shield = make_mock_shield()
     mock_shield.allow.side_effect = error
     manager = ShieldManager(MOCK_TASK_DIR, SandboxConfig())

@@ -52,6 +52,7 @@ from terok_shield import (
     HarvestReport,
     HooksInstaller,
     OverrideRevocation,
+    PrivateRangeRefusal,  # noqa: F401 - re-exported; ``allow`` lets it propagate unchanged
     RotationRisk,
     SecurityTierRefusal,  # noqa: F401 - re-exported; ``allow`` lets it propagate unchanged
     Shield,
@@ -464,10 +465,13 @@ class ShieldManager:
         ``SecurityTierRefusal``, propagated unchanged, and nothing is granted.
         Only a break-glass
         [`override`][terok_sandbox.integrations.shield.ShieldManager.override]
-        gets past that tier.  The refusal is a ``RuntimeError`` subclass, so a
-        caller that also handles the kill-switch refusal below catches it
-        first.  A ``*.`` target on a DNS tier that resolves names once raises
-        shield's ``ShieldNeedsSetup``, also unchanged.
+        gets past that tier.  A target that is an address in a private range,
+        or resolves to one, raises shield's ``PrivateRangeRefusal`` the same
+        way: the allow would open nothing, and a project allow or an override
+        opens it.  Both refusals are ``RuntimeError`` subclasses, so a caller
+        that also handles the kill-switch refusal below catches them first.
+        A ``*.`` target on a DNS tier that resolves names once raises shield's
+        ``ShieldNeedsSetup``, also unchanged.
 
         The returned ``AllowResult`` says how the grant landed: ``live`` with
         the addresses the running ruleset admits now — empty means nothing was
