@@ -505,13 +505,15 @@ class GitGate:
                 _clone_gate_mirror(self._upstream_url, gate_dir, env)
                 _normalise_fresh_gate(gate_dir)
             else:
-                _init_remoteless_gate(gate_dir)
+                _init_remoteless_gate(gate_dir, self._default_branch)
             created = True
 
         # A remoteless gate has nothing to fetch — skip the upstream fetch
         # (which would fail on a repo with no origin) and the clone-cache
-        # refresh (there is no upstream state to track).
+        # refresh (there is no upstream state to track).  Every sync still
+        # asserts the protection, so a gate created without it gains it.
         if not self._upstream_url:
+            _ensure_gate_protection(gate_dir)
             return _empty_sync_result(str(gate_dir), created=created)
 
         migrated, errors, notes, applied, pending, gate_only = self._sync_from_upstream(
@@ -1686,12 +1688,11 @@ def _read_refs(gate_dir: Path | str, prefix: str) -> dict[str, str]:
 def _ensure_gate_config(gate_dir: Path | str) -> bool:
     """Normalise the gate's git config; return whether this was a migration.
 
-    Idempotently establishes the three config facts the ref model rests
-    on: the snapshot fetch refspec (replacing the mirror-clone
-    ``+refs/*:refs/*`` that force-overwrote and pruned agent branches),
-    the hidden ``refs/terok`` namespace (containers must not see or forge
-    the snapshot/attic/backups), and always-on reflogs as the last-resort
-    recovery trail.  ``True`` means the destructive mirror configuration
+    Idempotently establishes the config facts the ref model rests on: the
+    snapshot fetch refspec (replacing the mirror-clone ``+refs/*:refs/*``
+    that force-overwrote and pruned agent branches) and the protection of
+    [`_ensure_gate_protection`][terok_sandbox.gate.mirror._ensure_gate_protection].
+    ``True`` means the destructive mirror configuration
     was actually present — the caller reports that one-time migration and
     classifies the sync accordingly (no snapshot memory exists yet).
     """
@@ -1702,11 +1703,21 @@ def _ensure_gate_config(gate_dir: Path | str) -> bool:
     if migrating:
         _git(gate_dir, "config", "--unset-all", "remote.origin.mirror")
         _git(gate_dir, "config", "--replace-all", "remote.origin.fetch", _FETCH_REFSPEC)
+    _ensure_gate_protection(gate_dir)
+    return migrating
+
+
+def _ensure_gate_protection(gate_dir: Path | str) -> None:
+    """Protect the gate's private refs and its history; needs no upstream.
+
+    Idempotently establishes the hidden ``refs/terok`` namespace
+    (containers must not see or forge the snapshot/attic/backups) and
+    always-on reflogs as the last-resort recovery trail.
+    """
     hidden = _git(gate_dir, "config", "--get-all", "transfer.hideRefs").stdout.split()
     if _TEROK_NAMESPACE not in hidden:
         _git(gate_dir, "config", "--add", "transfer.hideRefs", _TEROK_NAMESPACE)
     _git(gate_dir, "config", "core.logAllRefUpdates", "always")
-    return migrating
 
 
 def _normalise_fresh_gate(gate_dir: Path | str) -> None:
@@ -1803,17 +1814,20 @@ def _clone_gate_mirror(upstream_url: str, gate_dir: Path, env: dict) -> None:
         raise SystemExit(f"git clone --mirror failed: {e}")
 
 
-def _init_remoteless_gate(gate_dir: Path) -> None:
+def _init_remoteless_gate(gate_dir: Path, default_branch: str | None = None) -> None:
     """Initialise an empty bare repo at *gate_dir* with no configured remote.
 
     Used for projects without an upstream: the container can still push to
     the gate (it behaves like any other bare repo), but there is nothing
-    for the host to fetch.
+    for the host to fetch.  ``HEAD`` starts on *default_branch* when one
+    is given, so a clone of the gate checks out the branch the project
+    works on; without one, git's own default applies.
     """
+    initial_branch = [f"--initial-branch={default_branch}"] if default_branch else []
     gate_dir.mkdir(parents=True, exist_ok=True)
     try:
         subprocess.run(  # nosec B603 B607 - argv built from fixed verbs + repo-relative paths - binary PATH lookup is the cross-distro contract
-            ["git", "init", "--bare", str(gate_dir)],
+            ["git", "init", "--bare", *initial_branch, str(gate_dir)],
             executable=require_host_tool("git"),
             check=True,
             capture_output=True,

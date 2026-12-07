@@ -93,6 +93,20 @@ def _heads(gate_dir: Path) -> dict[str, str]:
     return _read_refs(gate_dir, "refs/heads/")
 
 
+def _make_remoteless_gate(tmp_path: Path, *branches: str) -> Path:
+    """Sync a gate without an upstream into existence; push one agent commit per branch."""
+    gate_dir = tmp_path / "gate" / "proj.git"
+    GitGate(scope="proj", gate_path=gate_dir, default_branch="main").sync()
+    work = tmp_path / "agent-work"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(work)], check=True, capture_output=True)
+    _commit(work, "file.txt", "v1\n")
+    for branch in branches:
+        _git(work, "checkout", "-q", "-B", branch, "main")
+        _commit(work, "agent.txt", f"work on {branch}\n")
+        _git(work, "push", "-q", str(gate_dir), f"HEAD:refs/heads/{branch}")
+    return gate_dir
+
+
 # ---------------------------------------------------------------------------
 # The regression that started all this
 # ---------------------------------------------------------------------------
@@ -690,6 +704,55 @@ class TestMigration:
         assert _read_refs(gate_dir, _SNAPSHOT_PREFIX) == _heads(gate_dir)
         assert _read_refs(gate_dir, "refs/pull/") == {}
         assert result["pending"] == []
+
+
+class TestRemotelessGate:
+    """A gate without an upstream is protected exactly like a mirrored one."""
+
+    @staticmethod
+    def _assert_protected(gate_dir: Path) -> None:
+        assert _git(gate_dir, "config", "--get-all", "transfer.hideRefs") == "refs/terok"
+        assert _git(gate_dir, "config", "core.logAllRefUpdates") == "always"
+
+    def test_new_gate_is_protected(self, tmp_path: Path) -> None:
+        gate_dir = tmp_path / "gate" / "proj.git"
+
+        GitGate(scope="proj", gate_path=gate_dir).sync()
+
+        self._assert_protected(gate_dir)
+
+    def test_existing_unprotected_gate_gains_protection_on_sync(self, tmp_path: Path) -> None:
+        gate_dir = tmp_path / "gate" / "proj.git"
+        subprocess.run(["git", "init", "--bare", str(gate_dir)], check=True, capture_output=True)
+
+        GitGate(scope="proj", gate_path=gate_dir).sync()
+
+        self._assert_protected(gate_dir)
+
+    def test_agent_rewrite_stays_recoverable_and_private_refs_stay_hidden(
+        self, tmp_path: Path
+    ) -> None:
+        gate_dir = _make_remoteless_gate(tmp_path, "main")
+        first_tip = _heads(gate_dir)["main"]
+        work = tmp_path / "agent-work"
+        _git(work, "commit", "-q", "--amend", "-m", "rewritten")
+
+        _git(work, "push", "-q", "--force", str(gate_dir), "HEAD:refs/heads/main")
+        hidden_push = subprocess.run(
+            ["git", "-C", str(work), "push", str(gate_dir), "HEAD:refs/terok/backup/forged"],
+            capture_output=True,
+            text=True,
+        )
+
+        assert first_tip in _git(gate_dir, "reflog", "show", "--format=%H", "refs/heads/main")
+        assert hidden_push.returncode != 0 and "hidden ref" in hidden_push.stderr
+
+    def test_head_starts_on_the_configured_default_branch(self, tmp_path: Path) -> None:
+        gate_dir = tmp_path / "gate" / "proj.git"
+
+        GitGate(scope="proj", gate_path=gate_dir, default_branch="trunk").sync()
+
+        assert _git(gate_dir, "symbolic-ref", "HEAD") == "refs/heads/trunk"
 
 
 class TestHiddenNamespace:
