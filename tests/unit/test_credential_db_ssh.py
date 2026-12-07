@@ -461,7 +461,10 @@ class TestScopeNameGuard:
             "_underscore",  # leading underscore
             "space in name",  # whitespace
             "null\x00char",  # NUL byte
-            "a" * 65,  # over the 64-char cap
+            "a" * 129,  # over the 128-char cap
+            "@",  # application sigil needs a name
+            "@@app",  # only one leading sigil
+            "app@other",  # foreign-scope sigil only at the start
             "%",  # bare sigil, no infra name
             "%Host",  # infra form is lowercase only
             "%host-suffix",  # infra form allows only [a-z]+
@@ -481,7 +484,9 @@ class TestScopeNameGuard:
             "My-Project",
             "alpha.beta",
             "0xdeadbeef",
-            "a" * 64,
+            "a" * 128,
+            "@computeMCP",
+            "@computeMCP." + "a" * 64,
             "%host",  # reserved infra scope: krun host-side keypair
             "%vault",  # any %[a-z]+ form is structurally accepted
         ],
@@ -515,6 +520,15 @@ class TestScopeNameGuard:
         db.assign_ssh_key("%host", key_id, allow_infra=True)  # no raise
         rows = db.list_ssh_keys_for_scope("%host")
         assert len(rows) == 1
+
+    def test_foreign_scope_is_caller_editable(self, db: CredentialDB) -> None:
+        """Foreign application scopes round-trip through ordinary key assignment APIs."""
+        key_id = _store_key(db, "fp-foreign")
+        scope = "@computeMCP." + "a" * 64
+        db.assign_ssh_key(scope, key_id)
+        assert [row.id for row in db.list_ssh_keys_for_scope(scope)] == [key_id]
+        db.unassign_ssh_key(scope, key_id)
+        assert db.list_ssh_keys_for_scope(scope) == []
 
     def test_unassign_rejects_infra_scope_by_default(self, db: CredentialDB) -> None:
         """User-facing remove paths can't decommission infra-reserved keys."""

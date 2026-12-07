@@ -26,8 +26,11 @@ from terok_sandbox.supervisor.install import (
     _resolve_sandbox_argv,
     install_supervisor_hooks,
     kill_all_supervisors,
+    stop_host_vault_services,
     uninstall_supervisor_hooks,
 )
+
+_VAULT_CGROUP = "0::/terok.slice/terok-vault.slice/example.service\n"
 
 
 @pytest.fixture
@@ -146,6 +149,92 @@ def test_uninstall_idempotent_on_empty_layout(install_env: dict[str, Path]) -> N
 def test_kill_all_supervisors_empty_when_no_pids_dir(install_env: dict[str, Path]) -> None:
     """Returns an empty list before the OCI hook has written any PID file."""
     assert kill_all_supervisors() == []
+
+
+@pytest.mark.parametrize("group", ["unrelated.slice", "terok-vault.slice-lookalike"])
+def test_host_vault_stop_ignores_other_cgroups(install_env: dict[str, Path], group: str) -> None:
+    """An unrelated cgroup does not require a user manager or trigger service stops."""
+    process = install_env["proc"] / "123"
+    process.mkdir()
+    (process / "cgroup").write_text(f"0::/{group}/example.service\n")
+    with patch("terok_sandbox.supervisor.install.subprocess.run") as run:
+        assert stop_host_vault_services() == []
+    run.assert_not_called()
+
+
+@pytest.mark.parametrize("returncode", [0, 1])
+def test_host_vault_stop_uses_explicit_unit_stop(
+    install_env: dict[str, Path], returncode: int
+) -> None:
+    """Stop the slice, not its PIDs, and preserve failures for the panic report."""
+    process = install_env["proc"] / "123"
+    process.mkdir()
+    (process / "cgroup").write_text(_VAULT_CGROUP)
+    binary = str(install_env["state"] / "systemctl")
+    with (
+        patch("terok_sandbox.supervisor.install.find_host_tool", return_value=binary),
+        patch(
+            "terok_sandbox.supervisor.install.subprocess.run",
+            return_value=subprocess.CompletedProcess([], returncode, "", "cannot stop"),
+        ) as run,
+    ):
+        assert stop_host_vault_services() == [
+            ("terok-vault.slice", "cannot stop" if returncode else None)
+        ]
+    run.assert_called_once_with(
+        [binary, "--user", "stop", "terok-vault.slice"],
+        capture_output=True,
+        text=True,
+        timeout=12,
+        check=False,
+    )
+
+
+def test_host_vault_stop_reports_missing_systemctl(install_env: dict[str, Path]) -> None:
+    """A managed consumer without its management tool is not reported as stopped."""
+    process = install_env["proc"] / "123"
+    process.mkdir()
+    (process / "cgroup").write_text(_VAULT_CGROUP)
+    with patch("terok_sandbox.supervisor.install.find_host_tool", return_value=None):
+        assert "systemctl unavailable" in stop_host_vault_services()[0][1]
+
+
+def test_host_vault_stop_is_bounded(install_env: dict[str, Path]) -> None:
+    """An unresponsive manager produces an error instead of hanging panic."""
+    process = install_env["proc"] / "123"
+    process.mkdir()
+    (process / "cgroup").write_text(_VAULT_CGROUP)
+    with (
+        patch("terok_sandbox.supervisor.install.find_host_tool", return_value="systemctl"),
+        patch(
+            "terok_sandbox.supervisor.install.subprocess.run",
+            side_effect=subprocess.TimeoutExpired("systemctl", 12),
+        ),
+    ):
+        assert "timed out" in stop_host_vault_services()[0][1]
+
+
+def test_host_vault_stop_ignores_other_users(install_env: dict[str, Path]) -> None:
+    """Another user's identically named slice is not evidence of our own services."""
+    process = install_env["proc"] / "123"
+    process.mkdir()
+    (process / "cgroup").write_text(_VAULT_CGROUP)
+    with (
+        patch("terok_sandbox.supervisor.install.os.getuid", return_value=process.stat().st_uid + 1),
+        patch("terok_sandbox.supervisor.install.subprocess.run") as run,
+    ):
+        assert stop_host_vault_services() == []
+    run.assert_not_called()
+
+
+def test_host_vault_stop_is_public_and_independent(install_env: dict[str, Path]) -> None:
+    """Callers can schedule host shutdown independently of container supervisor kills."""
+    from terok_sandbox import stop_host_vault_services as public_stop
+
+    assert public_stop is stop_host_vault_services
+    with patch("terok_sandbox.supervisor.install.stop_host_vault_services") as stop:
+        assert kill_all_supervisors() == []
+    stop.assert_not_called()
 
 
 def test_kill_all_supervisors_skips_stale_pids(

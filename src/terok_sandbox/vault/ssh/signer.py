@@ -125,16 +125,22 @@ class _DBKeyCache:
     thin resolver wrapper over ``_TokenDB`` with no cache to invalidate.
     """
 
-    def __init__(self, token_db: Any) -> None:
+    def __init__(self, token_db: Any, *, fallback_scope: str | None = None) -> None:
         self._token_db = token_db
+        self._fallback_scope = fallback_scope
 
     def get(self, scope: str) -> list[_ResolvedKey]:
-        """Return the scope's resolved keys, or ``[]`` if none are assigned.
+        """Resolve assigned keys, using the optional fallback only for an empty scope.
 
-        Always reads fresh from the DB — see the class docstring for why.
+        Always reads fresh from the DB. Select records before decoding so a
+        malformed assigned key cannot accidentally enable broader fallback keys.
         """
+        records = self._token_db.load_ssh_keys_for_scope(scope)
+        if not records and self._fallback_scope is not None and scope != self._fallback_scope:
+            scope = self._fallback_scope
+            records = self._token_db.load_ssh_keys_for_scope(scope)
         resolved: list[_ResolvedKey] = []
-        for record in self._token_db.load_ssh_keys_for_scope(scope):
+        for record in records:
             try:
                 resolved.append(_decode_record(record))
             except ValueError as exc:
@@ -462,7 +468,7 @@ async def start_ssh_signer_local(
 
 async def _bind_hardened_unix(
     path_str: str,
-    on_connect: Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]],
+    on_connect: Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None] | None],
     *,
     mode: int | None = None,
 ) -> asyncio.Server:
@@ -478,14 +484,23 @@ async def _bind_hardened_unix(
     # socket-creation-context is process-scoped, so awaiting inside the
     # context manager could leak ``terok_socket_t`` onto sockets created
     # by unrelated coroutines running during the await.
-    with socket_selinux_context():
-        sock = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
-        sock.bind(str(path))
-        sock.listen(128)
-    server = await asyncio.start_unix_server(on_connect, sock=sock)
-    harden_socket(path)
-    if mode is not None:
-        import os as _os
+    sock = None
+    bound = False
+    try:
+        with socket_selinux_context():
+            sock = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+            sock.bind(str(path))
+            bound = True
+            harden_socket(path)
+            if mode is not None:
+                import os as _os
 
-        _os.chmod(path, mode)
-    return server
+                _os.chmod(path, mode)
+            sock.listen(128)
+        return await asyncio.start_unix_server(on_connect, sock=sock)
+    except BaseException:
+        if sock is not None:
+            sock.close()
+        if bound:
+            path.unlink(missing_ok=True)
+        raise

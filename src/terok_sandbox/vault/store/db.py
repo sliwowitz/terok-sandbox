@@ -72,16 +72,13 @@ __all__ = [
 
 # ── Scope-name guard ────────────────────────────────────────────────────────
 
-_SCOPE_NAME_RE = re.compile(r"%[a-z]+|[A-Za-z0-9][A-Za-z0-9._-]*")
-"""Two parallel forms: ``%name`` for infrastructure scopes reserved by the
-sandbox itself (e.g. ``%host`` for the host-side krun keypair), and the
-plain ``name`` form for user/project scopes.  The leading ``%`` is a
-sigil that lets every call site distinguish operator-controlled scopes
-from caller-controlled ones at a glance, without a separate lookup."""
+_SCOPE_NAME_RE = re.compile(r"%[a-z]+|@?[A-Za-z0-9][A-Za-z0-9._-]*")
+"""Plain project scopes, editable ``@application`` scopes, and protected
+``%name`` infrastructure scopes. Dots can name subscopes in either editable
+form; names do not imply inheritance."""
 
-_MAX_SCOPE_LEN = 64
-"""Bound below the 108-byte AF_UNIX path limit once combined with
-``ssh-agent-local-<scope>.sock`` + ``runtime_dir``."""
+_MAX_SCOPE_LEN = 128
+"""Allow application prefixes plus full target names; socket paths have their own limit."""
 
 
 class InvalidScopeName(ValueError):
@@ -89,7 +86,7 @@ class InvalidScopeName(ValueError):
 
     Scopes are embedded verbatim in per-scope Unix-socket paths
     (``ssh-agent-local-<scope>.sock``), so unrestricted input could lead
-    to traversal (``../``) or oversized sockaddr strings.  Every write
+    to traversal (``../``).  Every write
     path that persists a scope validates through this helper first, so
     a malicious or buggy caller can't slip a hostile name past the CLI.
     """
@@ -98,8 +95,8 @@ class InvalidScopeName(ValueError):
 def _require_safe_scope(scope: str) -> None:
     """Reject scope names that would be unsafe as a filename fragment.
 
-    Structural-only — accepts both the user form
-    (``[A-Za-z0-9][A-Za-z0-9._-]*``) and the infrastructure form
+    Structural-only — accepts the user/application form
+    (``@?[A-Za-z0-9][A-Za-z0-9._-]*``) and the infrastructure form
     (``%[a-z]+``).  Use [`_require_user_scope`][terok_sandbox.vault.store.db._require_user_scope]
     on any write path driven by caller-supplied input so a non-CLI bypass
     can't persist or modify a sandbox-reserved ``%name`` scope.
@@ -111,7 +108,7 @@ def _require_safe_scope(scope: str) -> None:
     if not _SCOPE_NAME_RE.fullmatch(scope):
         raise InvalidScopeName(
             f"invalid scope {scope!r}: must match either user form "
-            "[A-Za-z0-9][A-Za-z0-9._-]* or infrastructure form %[a-z]+"
+            "@?[A-Za-z0-9][A-Za-z0-9._-]* or infrastructure form %[a-z]+"
         )
 
 

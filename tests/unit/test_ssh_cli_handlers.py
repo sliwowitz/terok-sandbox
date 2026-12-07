@@ -278,11 +278,11 @@ class TestScopeNameValidation:
     def test_oversize_scope_rejected(
         self, db_path: Path, mock_cfg: MagicMock, patched_open_db
     ) -> None:
-        """A 65-char scope exceeds the unix-socket-budget bound and fails at CLI time."""
+        """A scope beyond the identifier bound fails at CLI time."""
         from terok_sandbox.commands import _validate_scope_name
 
         with pytest.raises(SystemExit, match="exceeds"):
-            _validate_scope_name("x" * 65)
+            _validate_scope_name("x" * 129)
 
     def test_percent_prefix_rejected_at_cli(self) -> None:
         """The ``%`` prefix is reserved for sandbox infrastructure scopes.
@@ -304,6 +304,7 @@ class TestScopeNameValidation:
 
         _validate_scope_name("my-project")  # no raise
         _validate_scope_name("alpha.beta")
+        _validate_scope_name("@computeMCP.freyja")
 
 
 class TestImportMessaging:

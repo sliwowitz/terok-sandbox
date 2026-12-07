@@ -52,6 +52,10 @@ _BALLAST_NAME = "_supervisor_state.py"
 _WRAPPER_NAME = "supervisor_wrapper.py"
 _HOST_TOOLS_NAME = "_host_tools.py"
 
+#: Standalone vault consumers opt into this user slice for emergency shutdown.
+_VAULT_SLICE = "terok-vault.slice"
+_VAULT_STOP_TIMEOUT_S = 12
+
 
 def _descriptor_name(stage: str) -> str:
     """Per-stage filename for the supervisor hook JSON descriptor."""
@@ -218,6 +222,43 @@ def kill_all_supervisors() -> list[tuple[str, str | None]]:
             )
     results.extend(_kill_all_service_children())
     return results
+
+
+def stop_host_vault_services() -> list[tuple[str, str | None]]:
+    """Stop the opt-in vault slice, suppressing restarts and stopping dependent gateways.
+
+    A populated same-user cgroup is the evidence that these optional services
+    exist. Hosts without a user manager or standalone consumers need no action.
+    Unlike killing their processes, an explicit unit stop suppresses automatic
+    restarts and propagates through consumers' ``Requires=`` dependencies.
+    """
+    for path in _proc.PROC_DIR.glob("[0-9]*/cgroup"):
+        try:
+            if path.parent.stat().st_uid != os.getuid():
+                continue
+            groups = path.read_text().splitlines()
+        except OSError:
+            continue
+        if any(_VAULT_SLICE in group.rsplit(":", 1)[-1].split("/") for group in groups):
+            break
+    else:
+        return []
+
+    binary = find_host_tool("systemctl")
+    if binary is None:
+        return [(_VAULT_SLICE, "systemctl unavailable; host vault services remain active")]
+    try:
+        result = subprocess.run(  # nosec B603 - trusted systemctl path and fixed arguments
+            [binary, "--user", "stop", _VAULT_SLICE],
+            capture_output=True,
+            text=True,
+            timeout=_VAULT_STOP_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return [(_VAULT_SLICE, str(exc))]
+    error = None if result.returncode == 0 else result.stderr.strip() or "slice stop failed"
+    return [(_VAULT_SLICE, error)]
 
 
 def _kill_all_service_children() -> list[tuple[str, str | None]]:

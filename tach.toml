@@ -258,6 +258,15 @@ depends_on = [
     "terok_sandbox.vault.daemon.token_broker",
 ]
 
+[[modules]]
+path = "terok_sandbox.vault.ssh.service"
+layer = "foundation"
+depends_on = [
+    "terok_sandbox.vault.ssh.signer",
+    "terok_sandbox.vault.daemon.token_broker",
+    "terok_sandbox.vault.store.db",
+]
+
 # Vault.daemon — the long-running process: lifecycle, broker, audit.
 [[modules]]
 path = "terok_sandbox.vault.daemon"
