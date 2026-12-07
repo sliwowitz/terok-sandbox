@@ -13,7 +13,9 @@ with how the caller configures it:
   a read-only clone accelerator (faster than cloning over the network).
 - **No upstream** — ``sync()`` initialises the gate as a remoteless bare
   repo that the container can still push to.  Nothing is fetched because
-  there is no remote; subsequent syncs are no-ops.
+  there is no remote.  When an upstream is configured later, the next
+  sync adopts it: the branches the gate already holds stay gate-only
+  until upstream has them.
 
 [`GitGate`][terok_sandbox.gate.mirror.GitGate] is the main service class — wraps git CLI operations for
 syncing, comparing, and querying the gate.
@@ -467,6 +469,13 @@ class GitGate:
         A remoteless gate that already exists is a proper no-op: nothing
         re-initialises, and the returned op lists are empty.
 
+        The configured upstream is the one the gate fetches from.  An
+        existing gate whose origin differs — or that has none, because it
+        started remoteless — fetches from it directly, and records it as
+        its origin once that fetch succeeded.  The branches of a formerly
+        remoteless gate have no upstream history, so they come back as
+        ``gate_only_branches``, never as pending deletes.
+
         Only safe branch changes are applied here — creates and
         fast-forwards.  Deletes and non-fast-forward moves come back as
         ``pending`` proposals for
@@ -476,6 +485,9 @@ class GitGate:
 
         *branches* restricts the sync to the named branches (the auto-sync
         allowlist); the default full sync covers everything upstream has.
+        A sync that moves the gate to another upstream refreshes the whole
+        snapshot, because all of it describes the former one; *branches*
+        still limits which gate branches that sync touches.
 
         ``force_reinit`` recreates the whole local footprint — the bare
         mirror *and* the clone cache — so a hopeless state can always be
@@ -517,7 +529,7 @@ class GitGate:
             return _empty_sync_result(str(gate_dir), created=created)
 
         migrated, errors, notes, applied, pending, gate_only = self._sync_from_upstream(
-            env, branches, freshly_created=created
+            self._upstream_url, env, branches, freshly_created=created
         )
         success = not errors
 
@@ -553,7 +565,7 @@ class GitGate:
         }
 
     def _sync_from_upstream(
-        self, env: dict, branches: list[str] | None, *, freshly_created: bool
+        self, upstream_url: str, env: dict, branches: list[str] | None, *, freshly_created: bool
     ) -> tuple[bool, list[str], list[str], list[AppliedOp], list[PendingOp], list[str]]:
         """Normalise config, fetch, classify, apply safe ops — the sync core.
 
@@ -561,9 +573,21 @@ class GitGate:
         gate_only_branches)``.  A pre-existing gate may still carry the
         destructive mirror configuration (``+refs/*:refs/*`` + prune);
         that is normalised exactly once here, and the migration sync
-        classifies differently (no snapshot memory exists yet).  Any
-        exception collapses into ``errors``: sync is a boundary the TUI
-        poller and CLI call in loops, and a transient git hiccup must
+        classifies differently (no snapshot memory exists yet).
+
+        A pre-existing gate whose origin is not *upstream_url* is
+        switching upstream.  Its fetch reads the new upstream directly
+        and refreshes the whole snapshot, whatever *branches* selects.
+        The origin is recorded only once that fetch succeeded, so it
+        always names the upstream the snapshot describes: a failed switch
+        changes nothing, and the next sync tries it again.  The plan runs
+        before the recording, so the attic already holds what the fetch
+        pruned from the snapshot when the recording itself is refused.
+        A gate without an origin started remoteless and has no mirror
+        configuration to normalise.
+
+        Any exception collapses into ``errors``: sync is a boundary the
+        TUI poller and CLI call in loops, and a transient git hiccup must
         degrade into a reportable failed sync, not a crash.
         """
         migrated = False
@@ -572,16 +596,32 @@ class GitGate:
         applied: list[AppliedOp] = []
         pending: list[PendingOp] = []
         gate_only: list[str] = []
+        gate_dir = self._gate_path
+        origin = _as_origin_url(upstream_url)
+        recorded = [origin]  # a gate that this sync created was cloned from it
         try:
-            migrated = False if freshly_created else _ensure_gate_config(self._gate_path)
-            old_snapshot = _read_refs(self._gate_path, _SNAPSHOT_PREFIX)
-            fetch_error = self._fetch_upstream(env, branches, notes)
+            if not freshly_created:
+                urls = _git(gate_dir, "config", "--get-all", "remote.origin.url")
+                recorded = urls.stdout.splitlines()
+                if recorded:
+                    migrated = _ensure_gate_config(gate_dir)
+                else:
+                    _ensure_gate_protection(gate_dir)
+            switching = recorded != [origin]
+            old_snapshot = _read_refs(gate_dir, _SNAPSHOT_PREFIX)
+            fetch_error = (
+                self._fetch_upstream(env, None, notes, source=(origin, _FETCH_REFSPEC))
+                if switching
+                else self._fetch_upstream(env, branches, notes)
+            )
             if fetch_error is not None:
                 errors.append(fetch_error)
             else:
                 applied, pending, gate_only = self._plan_and_apply_safe_ops(
                     old_snapshot, branches, first_sync=migrated, notes=notes
                 )
+                if switching:
+                    notes.append(_record_origin(gate_dir, origin, adopted=not recorded))
         except subprocess.TimeoutExpired:
             errors.append("Sync timed out")
         except Exception as e:  # noqa: BLE001 - boundary: report; don't crash callers
@@ -589,14 +629,22 @@ class GitGate:
         return migrated, errors, notes, applied, pending, gate_only
 
     def _fetch_upstream(
-        self, env: dict, branches: list[str] | None, notes: list[str]
+        self,
+        env: dict,
+        branches: list[str] | None,
+        notes: list[str],
+        *,
+        source: tuple[str, ...] = ("origin",),
     ) -> str | None:
         """Fetch upstream state into the snapshot namespace.
 
         Full mode fetches with the configured snapshot refspec plus
         ``--prune`` (scoped to that refspec's target, so it never touches
         ``refs/heads``) and ``--tags`` (without ``--prune-tags`` — tags an
-        agent created on the gate are not sync's to delete).
+        agent created on the gate are not sync's to delete).  *source* is
+        what it reads: the recorded origin by default, or the URL of an
+        upstream the gate is switching to, followed by the snapshot
+        refspec that no configuration supplies yet.
 
         Selective mode fetches one explicit refspec per requested branch
         and prunes nothing; a branch upstream no longer advertises is
@@ -617,7 +665,7 @@ class GitGate:
             refspecs = [f"+{_HEADS_PREFIX}{b}:{_SNAPSHOT_PREFIX}{b}" for b in to_fetch]
             result = _git(gate_dir, "fetch", "origin", *refspecs, env=env, timeout=120)
         else:
-            result = _git(gate_dir, "fetch", "--prune", "--tags", "origin", env=env, timeout=120)
+            result = _git(gate_dir, "fetch", "--prune", "--tags", *source, env=env, timeout=120)
 
         if result.returncode == 0:
             return None
@@ -1255,6 +1303,12 @@ class GitGate:
         normalised the same way — a bare gate's HEAD must be a valid
         symref for ``git clone`` to work at all.
 
+        A dangling HEAD that upstream cannot settle — upstream is empty
+        or unreachable, or its default branch is not in the gate — falls
+        back to the configured default branch when the gate has it.  The
+        fallback only heals: a healthy HEAD never moves to the configured
+        branch, so an unreachable upstream cannot make HEAD flap.
+
         Returns ``None`` when HEAD is healthy (or was aligned), or a
         failure description — a gate whose HEAD stays dangling breaks
         every fresh clone, so ``sync()`` reports it as a sync failure
@@ -1263,45 +1317,36 @@ class GitGate:
         is healthy — there is simply nothing to point at yet.
         """
         gate_dir = self._gate_path
+        configured = f"{_HEADS_PREFIX}{self._default_branch}" if self._default_branch else None
         try:
             target = _git(gate_dir, "symbolic-ref", "--quiet", "HEAD", timeout=10).stdout.strip()
-            healthy = bool(target) and (
-                _git(gate_dir, "show-ref", "--verify", "--quiet", target, timeout=10).returncode
-                == 0
-            )
+            healthy = bool(target) and _ref_exists(gate_dir, target)
 
             upstream_head = _query_upstream_head_ref(str(gate_dir), env)
-            if upstream_head is None:
-                if healthy or not _read_refs(gate_dir, _HEADS_PREFIX):
-                    return None  # aligned enough, or healthy-empty (unborn HEAD)
-                return (
-                    f"gate HEAD {target or '(unset)'!r} is dangling and upstream's "
-                    "default branch could not be determined"
-                )
             if upstream_head == target and healthy:
                 return None
-            # The target must exist in the gate before HEAD is re-pointed —
+            # The new target must exist in the gate before HEAD is re-pointed —
             # otherwise this would swap one dangling symref for another and
             # report success (possible when upstream's HEAD moved between
             # our fetch and the ls-remote, or the new default's creation is
             # itself still pending).
-            exists = (
-                _git(
-                    gate_dir, "show-ref", "--verify", "--quiet", upstream_head, timeout=10
-                ).returncode
-                == 0
-            )
-            if not exists:
-                if healthy:
-                    return None  # keep the old, valid default until the new one lands
-                if not _read_refs(gate_dir, _HEADS_PREFIX):
-                    return None  # empty gate, empty upstream — unborn HEAD is correct
-                return (
-                    f"gate HEAD {target or '(unset)'!r} is dangling and upstream's "
+            if upstream_head and _ref_exists(gate_dir, upstream_head):
+                new_target = upstream_head
+            elif healthy or not _read_refs(gate_dir, _HEADS_PREFIX):
+                # Keep the old, valid default until the new one lands; the
+                # unborn HEAD of an empty gate is correct as it is.
+                return None
+            elif configured and _ref_exists(gate_dir, configured):
+                new_target = configured
+            else:
+                unsettled = (
                     f"default branch {upstream_head!r} is not present in the gate"
+                    if upstream_head
+                    else "default branch could not be determined"
                 )
-            _git(gate_dir, "symbolic-ref", "HEAD", upstream_head, timeout=10, check=True)
-            logger.info("Gate HEAD aligned: %s -> %s", target or "(unset)", upstream_head)
+                return f"gate HEAD {target or '(unset)'!r} is dangling and upstream's {unsettled}"
+            _git(gate_dir, "symbolic-ref", "HEAD", new_target, timeout=10, check=True)
+            logger.info("Gate HEAD aligned: %s -> %s", target or "(unset)", new_target)
             return None
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
             return f"gate HEAD alignment failed: {_describe_git_failure(exc)}"
@@ -1637,17 +1682,21 @@ def _query_upstream_head_ref(gate_dir: str, env: dict) -> str | None:
 
     Runs ``git ls-remote --symref origin HEAD`` inside the gate so the
     mirror's own origin URL and the caller's SSH env do the routing.
-    Returns ``None`` when upstream is unreachable or advertises no
-    symref (very old servers) — callers treat that as "cannot heal".
+    Returns ``None`` when upstream is unreachable, does not answer in
+    time, or advertises no symref (very old servers) — callers treat
+    that as "cannot heal".
     """
-    result = subprocess.run(  # nosec B603 B607 - argv built from fixed verbs + repo-relative paths - binary PATH lookup is the cross-distro contract
-        ["git", "-C", gate_dir, "ls-remote", "--symref", "origin", "HEAD"],
-        executable=require_host_tool("git"),
-        capture_output=True,
-        text=True,
-        env=env,
-        timeout=30,
-    )
+    try:
+        result = subprocess.run(  # nosec B603 B607 - argv built from fixed verbs + repo-relative paths - binary PATH lookup is the cross-distro contract
+            ["git", "-C", gate_dir, "ls-remote", "--symref", "origin", "HEAD"],
+            executable=require_host_tool("git"),
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired:
+        return None
     if result.returncode != 0:
         return None
     for line in result.stdout.splitlines():
@@ -1683,6 +1732,51 @@ def _read_refs(gate_dir: Path | str, prefix: str) -> dict[str, str]:
         sha, _, refname = line.partition(" ")
         refs[refname.removeprefix(prefix)] = sha
     return refs
+
+
+def _ref_exists(gate_dir: Path | str, ref: str) -> bool:
+    """Return whether the fully qualified *ref* resolves in the gate."""
+    return _git(gate_dir, "show-ref", "--verify", "--quiet", ref, timeout=10).returncode == 0
+
+
+def _record_origin(gate_dir: Path | str, origin: str, *, adopted: bool) -> str:
+    """Record *origin* as the gate's upstream; return the note that reports it.
+
+    Sync calls this once a fetch from *origin* has refreshed the whole
+    snapshot.  The origin ends up as a fresh clone records it: one URL.
+
+    An *adopted* gate started remoteless.  It gets the snapshot fetch
+    refspec of a fresh gate, and it held no snapshot of any upstream, so
+    sync keeps all its branches as gate-only work.  The refspec is
+    written before the URL: a recording that stops between the two
+    writes is taken up again by the next sync, never read as a legacy
+    mirror.  A gate whose origin moved keeps its snapshot memory: a
+    branch the new upstream lacks is proposed for deletion like any
+    branch deleted upstream.
+    """
+    if adopted:
+        _git(gate_dir, "config", "--replace-all", "remote.origin.fetch", _FETCH_REFSPEC, check=True)
+    _git(gate_dir, "config", "--replace-all", "remote.origin.url", origin, check=True)
+    if adopted:
+        return (
+            "gate adopted the configured upstream; "
+            "its branches stay gate-only until upstream has them"
+        )
+    return "gate origin re-pointed to the configured upstream"
+
+
+def _as_origin_url(upstream_url: str) -> str:
+    """Return *upstream_url* in the form the gate's origin holds it.
+
+    A fetch runs inside the gate, where a relative local path resolves
+    from the wrong directory.  ``git clone`` therefore records such a
+    path in absolute form, and so does this; every other URL is kept as
+    given.  Git's own rule tells the two apart: a local path has no
+    colon, or a slash before its first colon.
+    """
+    colon, slash = upstream_url.find(":"), upstream_url.find("/")
+    is_local_path = colon < 0 or 0 <= slash < colon
+    return os.path.join(os.getcwd(), upstream_url) if is_local_path else upstream_url
 
 
 def _ensure_gate_config(gate_dir: Path | str) -> bool:

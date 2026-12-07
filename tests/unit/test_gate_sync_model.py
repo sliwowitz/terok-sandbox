@@ -19,6 +19,7 @@ from pathlib import Path
 
 import pytest
 
+from terok_sandbox.gate import mirror
 from terok_sandbox.gate.mirror import (
     _ATTIC_PREFIX,
     _BACKUP_STAMP_FORMAT,
@@ -91,6 +92,15 @@ def _agent_push(tmp_path: Path, gate_dir: Path, branch: str, *, start: str = "ma
 
 def _heads(gate_dir: Path) -> dict[str, str]:
     return _read_refs(gate_dir, "refs/heads/")
+
+
+def _make_empty_upstream(tmp_path: Path) -> Path:
+    """Create a bare upstream with no commits — a freshly created forge repo."""
+    upstream = tmp_path / "empty-upstream.git"
+    subprocess.run(
+        ["git", "init", "--bare", "-b", "main", str(upstream)], check=True, capture_output=True
+    )
+    return upstream
 
 
 def _make_remoteless_gate(tmp_path: Path, *branches: str) -> Path:
@@ -753,6 +763,241 @@ class TestRemotelessGate:
         GitGate(scope="proj", gate_path=gate_dir, default_branch="trunk").sync()
 
         assert _git(gate_dir, "symbolic-ref", "HEAD") == "refs/heads/trunk"
+
+
+class TestUpstreamConfiguredLater:
+    """A gate that started without an upstream adopts one configured afterwards."""
+
+    @staticmethod
+    def _adopting_gate(gate_dir: Path, upstream: Path) -> GitGate:
+        return GitGate(
+            scope="proj", gate_path=gate_dir, upstream_url=str(upstream), default_branch="main"
+        )
+
+    def test_adoption_keeps_every_branch_gate_only(self, tmp_path: Path) -> None:
+        gate_dir = _make_remoteless_gate(tmp_path, "main", "feat/x")
+        before = _heads(gate_dir)
+        upstream = _make_empty_upstream(tmp_path)
+
+        result = self._adopting_gate(gate_dir, upstream).sync()
+
+        assert result["success"] is True and result["migrated"] is False
+        assert result["applied"] == [] and result["pending"] == []
+        assert result["gate_only_branches"] == ["feat/x", "main"]
+        assert _heads(gate_dir) == before
+        assert any("adopted" in note for note in result["notes"])
+        assert _git(gate_dir, "config", "remote.origin.url") == str(upstream)
+        assert _git(gate_dir, "config", "--get-all", "remote.origin.fetch") == _FETCH_REFSPEC
+
+    def test_adoption_is_reported_once(self, tmp_path: Path) -> None:
+        gate_dir = _make_remoteless_gate(tmp_path, "main")
+        gate = self._adopting_gate(gate_dir, _make_empty_upstream(tmp_path))
+        gate.sync()
+
+        result = gate.sync()
+
+        assert result["success"] is True and result["notes"] == []
+        assert result["gate_only_branches"] == ["main"]
+
+    def test_interrupted_adoption_is_taken_up_again(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An adoption that fails between its two config writes is not read as a legacy mirror."""
+        gate_dir = _make_remoteless_gate(tmp_path, "main")
+        gate = self._adopting_gate(gate_dir, _make_empty_upstream(tmp_path))
+        real_git = mirror._git
+        fails = iter((False, True))  # the second config write of the adoption fails
+
+        def interrupted(
+            cwd: Path, *args: str, check: bool = False, **kwargs: object
+        ) -> subprocess.CompletedProcess[str]:
+            if check and args[0] == "config" and next(fails, False):
+                raise subprocess.CalledProcessError(255, ["git", *args])
+            return real_git(cwd, *args, check=check, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(mirror, "_git", interrupted)
+
+        assert gate.sync()["success"] is False
+        result = gate.sync()
+
+        assert result["success"] is True and result["migrated"] is False
+        assert result["pending"] == [] and result["gate_only_branches"] == ["main"]
+
+    def test_published_branch_then_follows_upstream(self, tmp_path: Path) -> None:
+        gate_dir = _make_remoteless_gate(tmp_path, "main", "feat/x")
+        upstream = _make_empty_upstream(tmp_path)
+        gate = self._adopting_gate(gate_dir, upstream)
+        gate.sync()
+        _git(gate_dir, "push", "-q", str(upstream), "main")  # the operator publishes main
+
+        published = gate.sync()
+
+        assert published["pending"] == [] and published["gate_only_branches"] == ["feat/x"]
+
+        work = tmp_path / "upstream-work"
+        subprocess.run(
+            ["git", "clone", "-q", str(upstream), str(work)], check=True, capture_output=True
+        )
+        tip = _commit(work, "file.txt", "v2\n")
+        _git(work, "push", "-q", "origin", "main")
+
+        advanced = gate.sync()
+
+        assert [op["kind"] for op in advanced["applied"]] == ["fast_forward"]
+        assert _heads(gate_dir)["main"] == tip
+
+    def test_dangling_head_heals_to_the_configured_default(self, tmp_path: Path) -> None:
+        """An empty upstream names no default, so the configured one settles HEAD."""
+        gate_dir = _make_remoteless_gate(tmp_path, "main")
+        _git(gate_dir, "symbolic-ref", "HEAD", "refs/heads/master")
+
+        result = self._adopting_gate(gate_dir, _make_empty_upstream(tmp_path)).sync()
+
+        assert result["success"] is True
+        assert _git(gate_dir, "symbolic-ref", "HEAD") == "refs/heads/main"
+
+    def test_dangling_head_without_a_usable_default_fails_the_sync(self, tmp_path: Path) -> None:
+        gate_dir = _make_remoteless_gate(tmp_path, "main")
+        _git(gate_dir, "symbolic-ref", "HEAD", "refs/heads/master")
+        gate = GitGate(
+            scope="proj", gate_path=gate_dir, upstream_url=str(_make_empty_upstream(tmp_path))
+        )
+
+        result = gate.sync()
+
+        assert result["success"] is False
+        assert "could not be determined" in result["errors"][0]
+
+
+class TestUpstreamUrlChanged:
+    """The gate's origin follows the configured upstream URL."""
+
+    def test_sync_fetches_from_the_new_url(self, tmp_path: Path) -> None:
+        upstream = _make_upstream(tmp_path)
+        _git(upstream, "branch", "feature")
+        _make_gate(tmp_path, upstream).sync()
+        moved = tmp_path / "moved"
+        subprocess.run(
+            ["git", "clone", "-q", str(upstream), str(moved)], check=True, capture_output=True
+        )
+        tip = _commit(moved, "file.txt", "v2\n")
+        gate = _make_gate(tmp_path, moved)
+
+        result = gate.sync()
+
+        assert result["success"] is True and result["migrated"] is False
+        assert _git(gate._gate_path, "config", "remote.origin.url") == str(moved)
+        assert any("re-pointed" in note for note in result["notes"])
+        assert [op["kind"] for op in result["applied"]] == ["fast_forward"]
+        assert _heads(gate._gate_path)["master"] == tip
+        # a branch the new upstream lacks is proposed, never deleted
+        (op,) = result["pending"]
+        assert op["branch"] == "feature" and op["reason"] == "upstream_delete"
+        assert op["lossless"] is True and "feature" in _heads(gate._gate_path)
+
+    def test_selective_switch_refreshes_the_whole_snapshot(self, tmp_path: Path) -> None:
+        """No snapshot entry of the former upstream outlives the switch."""
+        upstream = _make_upstream(tmp_path)
+        _git(upstream, "branch", "feature")
+        _make_gate(tmp_path, upstream).sync()
+        moved = tmp_path / "moved"
+        subprocess.run(
+            ["git", "clone", "-q", str(upstream), str(moved)], check=True, capture_output=True
+        )
+        gate = _make_gate(tmp_path, moved)
+
+        result = gate.sync(branches=["master"])
+
+        assert result["success"] is True and result["pending"] == []  # the selection holds
+        assert set(_read_refs(gate._gate_path, _SNAPSHOT_PREFIX)) == {"master"}
+        assert [op["branch"] for op in gate.pending_ops()] == ["feature"]
+
+    def test_failed_switch_changes_nothing_and_is_retried(self, tmp_path: Path) -> None:
+        """The origin moves only once a fetch from the new upstream succeeded."""
+        upstream = _make_upstream(tmp_path)
+        _git(upstream, "branch", "feature")
+        _make_gate(tmp_path, upstream).sync()
+        moved = tmp_path / "moved"  # not there yet
+        gate = _make_gate(tmp_path, moved)
+
+        failed = gate.sync()
+
+        assert failed["success"] is False
+        assert _git(gate._gate_path, "config", "remote.origin.url") == str(upstream)
+
+        subprocess.run(
+            ["git", "clone", "-q", str(upstream), str(moved)], check=True, capture_output=True
+        )
+        retried = gate.sync(branches=["master"])
+
+        assert retried["success"] is True
+        assert _git(gate._gate_path, "config", "remote.origin.url") == str(moved)
+        assert set(_read_refs(gate._gate_path, _SNAPSHOT_PREFIX)) == {"master"}
+
+    def test_refused_origin_recording_keeps_the_branch_memory(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The fetch pruned the snapshot; the attic must hold the tip before anything can fail."""
+        upstream = _make_upstream(tmp_path)
+        _git(upstream, "branch", "feature")
+        _make_gate(tmp_path, upstream).sync()
+        moved = tmp_path / "moved"
+        subprocess.run(
+            ["git", "clone", "-q", str(upstream), str(moved)], check=True, capture_output=True
+        )
+        gate = _make_gate(tmp_path, moved)
+        real_git = mirror._git
+        refusals = iter((True,))  # git refuses the write that records the origin, once
+
+        def refused_once(
+            cwd: Path, *args: str, check: bool = False, **kwargs: object
+        ) -> subprocess.CompletedProcess[str]:
+            if check and args[0] == "config" and next(refusals, False):
+                raise subprocess.CalledProcessError(255, ["git", *args])
+            return real_git(cwd, *args, check=check, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(mirror, "_git", refused_once)
+
+        assert gate.sync()["success"] is False
+        (op,) = gate.sync()["pending"]
+
+        assert op["branch"] == "feature" and op["reason"] == "upstream_delete"
+
+    def test_unchanged_url_is_left_alone(self, tmp_path: Path) -> None:
+        upstream = _make_upstream(tmp_path)
+        gate = _make_gate(tmp_path, upstream)
+        gate.sync()
+
+        assert gate.sync()["notes"] == []
+
+    def test_second_origin_url_is_replaced_by_the_configured_one(self, tmp_path: Path) -> None:
+        upstream = _make_upstream(tmp_path)
+        gate = _make_gate(tmp_path, upstream)
+        gate.sync()
+        _git(gate._gate_path, "config", "--add", "remote.origin.url", str(tmp_path / "elsewhere"))
+
+        result = gate.sync()
+
+        assert result["success"] is True
+        assert _git(gate._gate_path, "config", "--get-all", "remote.origin.url") == str(upstream)
+
+    @pytest.mark.parametrize("name", ["upstream", "up:stream"])
+    def test_relative_local_path_keeps_resolving(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+    ) -> None:
+        """The origin holds a relative path in absolute form, as the first clone stored it."""
+        upstream = _make_upstream(tmp_path).rename(tmp_path / name)
+        monkeypatch.chdir(tmp_path)
+        gate = GitGate(
+            scope="proj", gate_path=tmp_path / "gate" / "proj.git", upstream_url=f"./{name}"
+        )
+        gate.sync()
+        tip = _commit(upstream, "file.txt", "v2\n")
+
+        result = gate.sync()
+
+        assert result["success"] is True and result["notes"] == []
+        assert _heads(gate._gate_path)["master"] == tip
 
 
 class TestHiddenNamespace:
