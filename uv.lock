@@ -2759,8 +2759,8 @@ test = [
 
 [[package]]
 name = "terok-shield"
-version = "0.10.1.dev457+ga7fec3cd9"
-source = { git = "https://github.com/sliwowitz/terok-shield.git?rev=feat%2Fpinned-allow#a7fec3cd9b754616b89602d06e8f9cd4300994cf" }
+version = "0.10.1.dev458+ga7a5309a4"
+source = { git = "https://github.com/sliwowitz/terok-shield.git?rev=feat%2Fpinned-allow#a7a5309a4931a33b7af7a7a6b21da2cdea3a31e5" }
 dependencies = [
     { name = "pydantic" },
     { name = "pyyaml" },
