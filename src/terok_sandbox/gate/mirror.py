@@ -26,7 +26,7 @@ terok-specific types like ``ProjectConfig``.
 Ref model
 ---------
 
-The gate keeps three ref namespaces, and the split is what makes sync safe:
+The gate keeps these ref namespaces, and the split is what makes sync safe:
 
 - ``refs/heads/*`` — the container-facing view.  Sync on its own only ever
   *creates* branches or *fast-forwards* them; every other change (delete,
@@ -34,11 +34,15 @@ The gate keeps three ref namespaces, and the split is what makes sync safe:
   [`apply_pending_ops`][terok_sandbox.gate.mirror.GitGate.apply_pending_ops]
   after the operator confirmed it.  Agent work pushed to the gate but not
   yet upstream therefore survives any number of syncs.
-- ``refs/terok/upstream/*`` — a private snapshot of upstream's heads,
-  force-updated and pruned freely on every fetch.  It is the "what did
-  upstream have last time" memory that classifies each branch: a gate head
-  equal to its snapshot entry has no gate-local work (a destructive op on
-  it is *lossless*), anything else diverged locally (*lossy*).
+- ``refs/terok/upstream/*`` — a private snapshot of upstream's heads.  It
+  is the "what did upstream have last time" memory that classifies each
+  branch: a gate head equal to its snapshot entry has no gate-local work
+  (a destructive op on it is *lossless*), anything else diverged locally
+  (*lossy*).
+- ``refs/terok/incoming/*`` — where a fetch puts upstream's heads.  The
+  snapshot moves to them only once the attic holds every tip that the move
+  erases, and the move empties this namespace again.  Incoming refs that
+  are left over mark a move that did not finish.
 - ``refs/terok/backup/<branch>/<stamp>-<sha12>`` — the old tip of every
   destructively changed branch, written before the change so nothing ever
   becomes unreachable.  Sync writes these before applying a confirmed
@@ -51,8 +55,8 @@ The gate keeps three ref namespaces, and the split is what makes sync safe:
   as the unnamed last resort (``gc.reflogExpire``, 90 days by default).
 - ``refs/terok/attic/<branch>`` — the last upstream tip a branch had
   before it went pending (deleted upstream, or rewritten while the gate
-  head stayed behind).  The pruning, force-updating snapshot forgets that
-  tip immediately, but it is exactly what proves a pending op lossless —
+  head stayed behind).  The snapshot forgets that tip at its next move,
+  but it is exactly what proves a pending op lossless —
   so the attic keeps it until the branch is resolved (op applied, or gate
   and upstream agree again).  First writer wins: across repeated upstream
   rewrites the attic still names the last tip the gate was actually in
@@ -267,8 +271,12 @@ _TEROK_NAMESPACE = "refs/terok"
 _SNAPSHOT_PREFIX = "refs/terok/upstream/"
 _BACKUP_PREFIX = "refs/terok/backup/"
 _ATTIC_PREFIX = "refs/terok/attic/"
+_INCOMING_PREFIX = "refs/terok/incoming/"
 _HEADS_PREFIX = "refs/heads/"
 _FETCH_REFSPEC = f"+{_HEADS_PREFIX}*:{_SNAPSHOT_PREFIX}*"
+_INCOMING_REFSPEC = f"+{_HEADS_PREFIX}*:{_INCOMING_PREFIX}*"
+#: Gate config key naming the upstream that the snapshot holds in full.
+_SNAPSHOT_ORIGIN_KEY = "terok.snapshotOrigin"
 #: git's "ref must not exist yet" / "delete unconditionally" CAS sentinel.
 _ZERO_SHA = "0" * 40
 #: Timestamp format baked into backup ref names — sortable, filesystem- and
@@ -284,11 +292,13 @@ def _git(
     env: dict | None = None,
     timeout: float = 30,
     check: bool = False,
+    input_text: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Run a git subcommand inside *gate_dir* with captured text output."""
+    """Run a git subcommand inside *gate_dir* with captured text output; *input_text* is its stdin."""
     return subprocess.run(  # nosec B603 B607 - argv built from fixed verbs + repo-relative paths - binary PATH lookup is the cross-distro contract
         ["git", "-C", str(gate_dir), *args],
         executable=require_host_tool("git"),
+        input=input_text,
         capture_output=True,
         text=True,
         env=env,
@@ -497,10 +507,12 @@ class GitGate:
 
         The configured upstream is the one the gate fetches from.  An
         existing gate whose origin differs — or that has none, because it
-        started remoteless — fetches from it directly, and records it as
-        its origin once that fetch succeeded.  The branches of a formerly
-        remoteless gate have no upstream history, so they come back as
-        ``gate_only_branches``, never as pending deletes.
+        started remoteless — fetches everything from it directly, and
+        records it as its origin once that fetch succeeded.  A switch that
+        fails before its recording changes no gate branch and no snapshot
+        entry, and the next sync tries it again.  The branches of a
+        formerly remoteless gate have no upstream history, so they come
+        back as ``gate_only_branches``, never as pending deletes.
 
         Only safe branch changes are applied here — creates and
         fast-forwards.  Deletes and non-fast-forward moves come back as
@@ -511,9 +523,10 @@ class GitGate:
 
         *branches* restricts the sync to the named branches (the auto-sync
         allowlist); the default full sync covers everything upstream has.
-        A sync that moves the gate to another upstream refreshes the whole
-        snapshot, because all of it describes the former one; *branches*
-        still limits which gate branches that sync touches.
+        A sync fetches everything until the snapshot holds the configured
+        upstream in full: after a switch, all of the snapshot describes the
+        former upstream.  *branches* still limits which gate branches such
+        a sync touches.
 
         ``force_reinit`` recreates the whole local footprint — the bare
         mirror *and* the clone cache — so a hopeless state can always be
@@ -612,22 +625,23 @@ class GitGate:
         that is normalised exactly once here, and the migration sync
         classifies differently (no snapshot memory exists yet).
 
-        A pre-existing gate whose origin is not *upstream_url* is
-        switching upstream.  Its fetch reads the new upstream directly
-        and refreshes the whole snapshot, whatever *branches* selects.
-        The origin is recorded only once that fetch succeeded and the
-        attic holds what it erased, and before the plan changes any gate
-        branch.  A failed switch therefore changes no gate branch: it
-        keeps the recorded origin, and the next sync tries it again.
-        A gate without an origin started remoteless and has no mirror
-        configuration to normalise.
+        The fetch puts upstream's heads into ``refs/terok/incoming/``.  The
+        snapshot moves to them only after the attic holds every tip that
+        the move erases, so a failure at any step loses no tip that a
+        pending op needs.  The move empties the incoming namespace, and
+        incoming refs that are left over make the next sync fetch in full.
+        So does a snapshot that does not hold the configured upstream in
+        full (``terok.snapshotOrigin`` names the upstream that it holds):
+        a selection would refresh only part of it.
 
-        The attic is brought up to date right after the fetch, also when
-        the fetch failed or timed out: git may have erased snapshot
-        entries before it gave up, and those tips exist nowhere else.
-        The plan runs only when the fetch and the attic both succeeded.
-        After a refused attic write, the snapshot holds the entry that
-        the attic put back, and a plan would read that old tip.
+        A pre-existing gate whose origin is not *upstream_url* is
+        switching upstream.  It fetches everything from the new upstream
+        directly.  Once that fetch succeeded and the attic is ready, it
+        records the new origin, and then the snapshot moves.  A switch
+        that fails before its recording changes no gate branch and no
+        snapshot entry; it keeps the recorded origin, and the next sync
+        tries it again.  A gate without an origin started remoteless and
+        has no mirror configuration to normalise.
 
         Any exception collapses into ``errors``: sync is a boundary the
         TUI poller and CLI call in loops, and a transient git hiccup must
@@ -651,23 +665,33 @@ class GitGate:
                 else:
                     _ensure_gate_protection(gate_dir)
             switching = recorded != [origin]
+            held = _git(gate_dir, "config", "--get", _SNAPSHOT_ORIGIN_KEY).stdout.strip()
+            unfinished = bool(_read_refs(gate_dir, _INCOMING_PREFIX))
+            selection = None if switching or held != origin or unfinished else branches or None
             old_snapshot = _read_refs(gate_dir, _SNAPSHOT_PREFIX)
-            try:
-                fetch_error = (
-                    self._fetch_upstream(env, None, notes, source=(origin, _FETCH_REFSPEC))
-                    if switching
-                    else self._fetch_upstream(env, branches, notes)
-                )
-            finally:
-                errors += self._update_attic(old_snapshot)
-            if fetch_error is not None:
+            if fetch_error := self._fetch_upstream(
+                env, selection, notes, source=origin if switching else "origin"
+            ):
                 errors.append(fetch_error)
-            if not errors:
-                if switching:
-                    notes.append(_record_origin(gate_dir, origin, adopted=not recorded))
-                applied, pending, gate_only = self._plan_and_apply_safe_ops(
-                    old_snapshot, branches, first_sync=migrated, notes=notes
+            else:
+                incoming = _read_refs(gate_dir, _INCOMING_PREFIX)
+                new_snapshot = (
+                    incoming
+                    if selection is None
+                    else {b: sha for b, sha in old_snapshot.items() if b not in selection}
+                    | incoming
                 )
+                errors += self._remember_pending(old_snapshot, new_snapshot)
+                if not errors:
+                    if switching:
+                        notes.append(_record_origin(gate_dir, origin, adopted=not recorded))
+                    _move_snapshot(gate_dir, old_snapshot, new_snapshot)
+                    if held != origin:
+                        _git(gate_dir, "config", _SNAPSHOT_ORIGIN_KEY, origin, check=True)
+                    applied, pending, gate_only = self._plan_and_apply_safe_ops(
+                        old_snapshot, branches, first_sync=migrated, notes=notes
+                    )
+                    errors += self._forget_resolved()
         except subprocess.TimeoutExpired:
             errors.append("Sync timed out")
         except Exception as e:  # noqa: BLE001 - boundary: report; don't crash callers
@@ -680,38 +704,48 @@ class GitGate:
         branches: list[str] | None,
         notes: list[str],
         *,
-        source: tuple[str, ...] = ("origin",),
+        source: str = "origin",
     ) -> str | None:
-        """Fetch upstream state into the snapshot namespace.
+        """Fetch upstream's heads into ``refs/terok/incoming/``; the snapshot stays.
 
-        Full mode fetches with the configured snapshot refspec plus
-        ``--prune`` (scoped to that refspec's target, so it never touches
-        ``refs/heads``) and ``--tags`` (without ``--prune-tags`` — tags an
-        agent created on the gate are not sync's to delete).  *source* is
-        what it reads: the recorded origin by default, or the URL of an
-        upstream the gate is switching to, followed by the snapshot
-        refspec that no configuration supplies yet.
+        Full mode fetches every head from *source* — the recorded origin
+        by default, or the URL of an upstream the gate is switching to —
+        with ``--prune`` (scoped to the incoming namespace, so it also
+        clears what an unfinished sync left there) and ``--tags`` (without
+        ``--prune-tags`` — tags an agent created on the gate are not sync's
+        to delete).
 
-        Selective mode fetches one explicit refspec per requested branch
-        and prunes nothing; a branch upstream no longer advertises is
-        detected via ``ls-remote`` and its snapshot entry dropped by hand —
-        that *is* the deletion signal in this mode.
+        Selective mode fetches one explicit refspec per requested branch.
+        A branch upstream no longer advertises is detected via
+        ``ls-remote`` and left out: its missing incoming ref *is* the
+        deletion signal in this mode.
 
-        Returns an error description, or ``None`` on success.  A fetch
-        whose only complaint is force-moved upstream tags is a success
-        with a note: git rejects clobbering existing tags (rc 1) on every
-        subsequent fetch, and one moved tag must not wedge sync forever.
+        ``--refmap=`` keeps git from also writing the snapshot through the
+        origin's configured refspec.  Returns an error description, or
+        ``None`` on success.  A fetch whose only complaint is force-moved
+        upstream tags is a success with a note: git rejects clobbering
+        existing tags (rc 1) on every subsequent fetch, and one moved tag
+        must not wedge sync forever.
         """
         gate_dir = self._gate_path
         if branches:
-            missing = self._drop_snapshots_of_deleted(env, branches)
-            to_fetch = [b for b in branches if b not in missing]
-            if not to_fetch:
+            present = self._upstream_has(env, branches)
+            if not present:
                 return None
-            refspecs = [f"+{_HEADS_PREFIX}{b}:{_SNAPSHOT_PREFIX}{b}" for b in to_fetch]
-            result = _git(gate_dir, "fetch", "origin", *refspecs, env=env, timeout=120)
+            refspecs = [f"+{_HEADS_PREFIX}{b}:{_INCOMING_PREFIX}{b}" for b in present]
+            result = _git(gate_dir, "fetch", "--refmap=", "origin", *refspecs, env=env, timeout=120)
         else:
-            result = _git(gate_dir, "fetch", "--prune", "--tags", *source, env=env, timeout=120)
+            result = _git(
+                gate_dir,
+                "fetch",
+                "--prune",
+                "--tags",
+                "--refmap=",
+                source,
+                _INCOMING_REFSPEC,
+                env=env,
+                timeout=120,
+            )
 
         if result.returncode == 0:
             return None
@@ -721,14 +755,11 @@ class GitGate:
             return None
         return f"fetch failed: {result.stderr.strip()}"
 
-    def _drop_snapshots_of_deleted(self, env: dict, branches: list[str]) -> set[str]:
-        """Return requested *branches* gone from upstream; drop their snapshots.
+    def _upstream_has(self, env: dict, branches: list[str]) -> list[str]:
+        """Return the requested *branches* that upstream still has.
 
-        One batched ``ls-remote --heads`` roundtrip answers "which of these
-        still exist" — fetching a deleted ref would otherwise fail the whole
-        selective fetch.  The snapshot entry of a deleted branch is removed
-        here so the classifier sees the deletion the same way a pruning
-        full fetch would show it.
+        One batched ``ls-remote --heads`` roundtrip answers it — fetching a
+        deleted ref would otherwise fail the whole selective fetch.
         """
         listed = _git(
             self._gate_path,
@@ -741,10 +772,7 @@ class GitGate:
             check=True,
         ).stdout
         alive = {line.split("\t")[1].removeprefix(_HEADS_PREFIX) for line in listed.splitlines()}
-        missing = set(branches) - alive
-        for branch in missing:
-            _git(self._gate_path, "update-ref", "-d", f"{_SNAPSHOT_PREFIX}{branch}")
-        return missing
+        return [b for b in branches if b in alive]
 
     def _plan_and_apply_safe_ops(
         self,
@@ -826,7 +854,7 @@ class GitGate:
         """
         if gate_sha is None:
             if upstream_sha is None:
-                return None  # attic residue only — handled by _update_attic
+                return None  # attic residue only — the attic drops it
             return {"branch": branch, "kind": "create", "old_sha": None, "new_sha": upstream_sha}
 
         if upstream_sha is not None:
@@ -918,50 +946,65 @@ class GitGate:
             return f"skipped {op['kind']} of {op['branch']}: ref moved during sync"
         return None
 
-    def _update_attic(self, old_snapshot: dict[str, str]) -> list[str]:
-        """Maintain the attic — provenance memory for branches gone pending.
+    def _remember_pending(
+        self, old_snapshot: dict[str, str], new_snapshot: dict[str, str]
+    ) -> list[str]:
+        """Record in the attic the tips that the snapshot's next move erases.
 
-        A pruning, force-updating fetch erases the snapshot entry that
-        proved a pending op lossless (and, for deletes, that the branch
-        ever came from upstream at all), so the *next* sync — and any
-        offline [`pending_ops`][terok_sandbox.gate.mirror.GitGate.pending_ops]
-        call — would be unable to classify it.  The attic records the
-        pre-fetch tip the first time a branch goes pending (first writer
-        wins) and drops it once the branch is resolved: gate and upstream
-        agree again (equal or fast-forwardable), or the gate head is gone.
+        Moving the snapshot from *old_snapshot* to *new_snapshot* erases
+        the entry that proves a pending op lossless (and, for deletes,
+        that the branch ever came from upstream at all), so the *next*
+        sync — and any offline
+        [`pending_ops`][terok_sandbox.gate.mirror.GitGate.pending_ops]
+        call — would be unable to classify it.  The attic records the tip
+        of the snapshot in place the first time a branch goes pending
+        (first writer wins).  That tip is right whether the move then
+        happens or not: any later move away from the same snapshot would
+        record the same one.
 
-        *old_snapshot* is the snapshot from before the fetch.  Returns the
-        writes that git refused.  A tip that cannot enter the attic goes
-        back into the snapshot: the next sync then sees the branch change
-        again and records it.
+        Entries of gate heads that are gone go first: such an entry is
+        never read again, and its name (``feature/x``) may block the entry
+        of a new one (``feature``).  Returns the writes that git refused;
+        the snapshot then stays where it was, and the next sync tries
+        again.
         """
         gate_dir = self._gate_path
-        new_snapshot = _read_refs(gate_dir, _SNAPSHOT_PREFIX)
         heads = _read_refs(gate_dir, _HEADS_PREFIX)
         attic = _read_refs(gate_dir, _ATTIC_PREFIX)
         refused: list[str] = []
-
-        def written(*entry: str) -> bool:
-            """Run one ``update-ref`` on the attic; keep git's complaint if it refuses."""
-            result = _git(gate_dir, "update-ref", *entry)
-            if result.returncode != 0:
-                refused.append(f"attic update failed: {result.stderr.strip()}")
-            return result.returncode == 0
-
-        for branch, gate_sha in heads.items():
-            upstream_sha = new_snapshot.get(branch)
-            resolved = upstream_sha is not None and (
-                gate_sha == upstream_sha or self._is_ancestor(gate_sha, upstream_sha)
-            )
-            if resolved:
-                if branch in attic:
-                    written("-d", f"{_ATTIC_PREFIX}{branch}")
-            elif branch not in attic and (old_sha := old_snapshot.get(branch)) is not None:
-                if not written(f"{_ATTIC_PREFIX}{branch}", old_sha):
-                    _git(gate_dir, "update-ref", f"{_SNAPSHOT_PREFIX}{branch}", old_sha)
-        for branch in attic.keys() - heads.keys():
-            written("-d", f"{_ATTIC_PREFIX}{branch}")
+        for branch in sorted(attic.keys() - heads.keys()):
+            refused += _write_attic(gate_dir, "-d", f"{_ATTIC_PREFIX}{branch}")
+        for branch, gate_sha in sorted(heads.items()):
+            old_sha = old_snapshot.get(branch)
+            if branch in attic or old_sha is None:
+                continue
+            if not self._upstream_contains(gate_sha, new_snapshot.get(branch)):
+                refused += _write_attic(gate_dir, f"{_ATTIC_PREFIX}{branch}", old_sha)
         return refused
+
+    def _forget_resolved(self) -> list[str]:
+        """Drop the attic entries of the branches that the snapshot resolves.
+
+        A branch is resolved once gate and upstream agree again: upstream
+        holds the gate's tip, at its head or behind it.  This runs only
+        after the snapshot moved, so it never drops an entry that a
+        snapshot which stayed in place still needs.  Returns the drops
+        that git refused.
+        """
+        gate_dir = self._gate_path
+        snapshot = _read_refs(gate_dir, _SNAPSHOT_PREFIX)
+        heads = _read_refs(gate_dir, _HEADS_PREFIX)
+        refused: list[str] = []
+        for branch in sorted(_read_refs(gate_dir, _ATTIC_PREFIX).keys() & heads.keys()):
+            if self._upstream_contains(heads[branch], snapshot.get(branch)):
+                refused += _write_attic(gate_dir, "-d", f"{_ATTIC_PREFIX}{branch}")
+        return refused
+
+    def _upstream_contains(self, gate_sha: str, upstream_sha: str | None) -> bool:
+        """Return whether upstream's tip is the gate's tip or a descendant of it."""
+        return upstream_sha is not None and (
+            gate_sha == upstream_sha or self._is_ancestor(gate_sha, upstream_sha)
+        )
 
     def pending_ops(self) -> list[PendingOp]:
         """Recompute the pending destructive ops without touching the network.
@@ -1804,8 +1847,9 @@ def _ref_exists(gate_dir: Path | str, ref: str) -> bool:
 def _record_origin(gate_dir: Path | str, origin: str, *, adopted: bool) -> str:
     """Record *origin* as the gate's upstream; return the note that reports it.
 
-    Sync calls this once a fetch from *origin* has refreshed the whole
-    snapshot.  The origin ends up as a fresh clone records it: one URL.
+    Sync calls this once a fetch of everything from *origin* succeeded,
+    before the snapshot moves to what it brought.  The origin ends up as
+    a fresh clone records it: one URL.
 
     An *adopted* gate started remoteless.  It gets the snapshot fetch
     refspec of a fresh gate, and it held no snapshot of any upstream, so
@@ -1825,6 +1869,39 @@ def _record_origin(gate_dir: Path | str, origin: str, *, adopted: bool) -> str:
             "its branches stay gate-only until upstream has them"
         )
     return "gate origin re-pointed to the configured upstream"
+
+
+def _move_snapshot(gate_dir: Path | str, old: dict[str, str], new: dict[str, str]) -> None:
+    """Turn the snapshot from *old* into *new*, and empty the incoming namespace.
+
+    Git cannot remove ``feature/x`` and create ``feature`` in one
+    transaction, so the entries that leave go first, in a transaction of
+    their own.  The second transaction writes the rest and removes the
+    incoming refs: until it succeeded, they make the next sync fetch in
+    full.  Raises ``RuntimeError`` with git's complaint if git refuses
+    either transaction.
+    """
+    leaving = [f"delete {_SNAPSHOT_PREFIX}{branch}" for branch in sorted(old.keys() - new.keys())]
+    arriving = [
+        f"update {_SNAPSHOT_PREFIX}{branch} {sha}"
+        for branch, sha in sorted(new.items())
+        if old.get(branch) != sha
+    ]
+    arriving += [
+        f"delete {_INCOMING_PREFIX}{name}" for name in _read_refs(gate_dir, _INCOMING_PREFIX)
+    ]
+    for commands in (leaving, arriving):
+        if not commands:
+            continue
+        result = _git(gate_dir, "update-ref", "--stdin", input_text="\n".join(commands) + "\n")
+        if result.returncode != 0:
+            raise RuntimeError(f"snapshot update failed: {result.stderr.strip()}")
+
+
+def _write_attic(gate_dir: Path | str, *entry: str) -> list[str]:
+    """Run one ``update-ref`` on the attic; return git's complaint if it refuses."""
+    result = _git(gate_dir, "update-ref", *entry)
+    return [] if result.returncode == 0 else [f"attic update failed: {result.stderr.strip()}"]
 
 
 def _as_origin_url(upstream_url: str) -> str:

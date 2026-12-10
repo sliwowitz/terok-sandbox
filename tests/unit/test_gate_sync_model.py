@@ -25,6 +25,7 @@ from terok_sandbox.gate.mirror import (
     _ATTIC_PREFIX,
     _BACKUP_STAMP_FORMAT,
     _FETCH_REFSPEC,
+    _INCOMING_PREFIX,
     _SNAPSHOT_PREFIX,
     GitGate,
     PendingOp,
@@ -274,17 +275,19 @@ class TestPendingDeletes:
         assert _read_refs(gate._gate_path, _ATTIC_PREFIX) == {}
 
     def test_half_finished_fetch_keeps_the_proposal(self, synced: tuple[Path, GitGate]) -> None:
-        """A fetch prunes the snapshot entry first; its failure after that must not cost the record."""
+        """A fetch that fails half-way moves no snapshot entry, so the tip waits for the retry."""
         upstream, gate = synced
         _git(upstream, "branch", "-D", "feature")
         _commit(upstream, "file.txt", "v2\n")
-        stale_lock = gate._gate_path / _SNAPSHOT_PREFIX / "master.lock"
-        stale_lock.touch()  # git cannot move this entry
+        before = _read_refs(gate._gate_path, _SNAPSHOT_PREFIX)
+        stale_lock = gate._gate_path / _INCOMING_PREFIX / "master.lock"
+        stale_lock.parent.mkdir(parents=True, exist_ok=True)
+        stale_lock.touch()  # git cannot write this incoming ref
 
         failed = gate.sync()
 
         assert failed["success"] is False
-        assert "feature" not in _read_refs(gate._gate_path, _SNAPSHOT_PREFIX)  # it got this far
+        assert _read_refs(gate._gate_path, _SNAPSHOT_PREFIX) == before
 
         stale_lock.unlink()
         (op,) = gate.sync()["pending"]
@@ -292,10 +295,34 @@ class TestPendingDeletes:
         assert op["branch"] == "feature" and op["reason"] == "upstream_delete"
         assert op["lossless"] is True
 
+    def test_branch_replaced_by_one_below_its_name_keeps_its_record(
+        self, synced: tuple[Path, GitGate]
+    ) -> None:
+        """``feature`` stays in the snapshot until the attic holds it, even when ``feature/x`` arrives."""
+        upstream, gate = synced
+        feature_sha = _heads(gate._gate_path)["feature"]
+        _git(upstream, "branch", "-D", "feature")
+        _git(upstream, "branch", "feature/x")
+        stale_lock = gate._gate_path / _ATTIC_PREFIX / "feature.lock"
+        stale_lock.parent.mkdir(parents=True, exist_ok=True)
+        stale_lock.touch()
+
+        assert gate.sync()["success"] is False
+        assert _read_refs(gate._gate_path, _SNAPSHOT_PREFIX)["feature"] == feature_sha
+
+        stale_lock.unlink()
+        retried = gate.sync()
+
+        assert retried["success"] is True
+        (op,) = retried["pending"]
+        assert op["branch"] == "feature" and op["reason"] == "upstream_delete"
+        assert op["lossless"] is True
+        assert set(_read_refs(gate._gate_path, _SNAPSHOT_PREFIX)) == {"master", "feature/x"}
+
     def test_refused_attic_write_fails_the_sync_and_is_retried(
         self, synced: tuple[Path, GitGate]
     ) -> None:
-        """A tip that cannot enter the attic goes back into the snapshot for the next sync."""
+        """A tip that cannot enter the attic stays in the snapshot for the next sync."""
         upstream, gate = synced
         feature_sha = _heads(gate._gate_path)["feature"]
         _git(upstream, "branch", "-D", "feature")
@@ -372,7 +399,7 @@ class TestPendingForces:
         assert op["gate_only_commits"] == 1
 
     def test_refused_attic_write_moves_no_branch(self, tmp_path: Path) -> None:
-        """No plan runs on the snapshot entry that a refused attic write put back."""
+        """No plan runs while a tip waits for the attic."""
         upstream = _make_upstream(tmp_path)
         _git(upstream, "checkout", "-q", "-b", "dev")
         behind = _commit(upstream, "dev.txt", "d1\n")
@@ -399,6 +426,37 @@ class TestPendingForces:
         assert op["branch"] == "dev" and op["kind"] == "force_update"
         assert op["upstream_sha"] == rewritten
         assert _heads(gate._gate_path)["dev"] == behind
+
+    def test_selective_sync_keeps_the_tip_until_the_attic_holds_it(
+        self, rewritten: tuple[Path, GitGate, str]
+    ) -> None:
+        """A selective fetch writes no snapshot entry either."""
+        _, gate, synced_dev = rewritten
+        stale_lock = gate._gate_path / _ATTIC_PREFIX / "dev.lock"
+        stale_lock.parent.mkdir(parents=True, exist_ok=True)
+        stale_lock.touch()
+
+        assert gate.sync(branches=["dev"])["success"] is False
+        assert _read_refs(gate._gate_path, _SNAPSHOT_PREFIX)["dev"] == synced_dev
+
+        stale_lock.unlink()
+        (op,) = gate.sync(branches=["dev"])["pending"]
+
+        assert op["branch"] == "dev" and op["lossless"] is True
+
+    def test_entry_of_a_vanished_head_does_not_block_a_new_one(
+        self, rewritten: tuple[Path, GitGate, str]
+    ) -> None:
+        """An attic entry under ``dev/x`` whose head is gone leaves the name ``dev`` free."""
+        _, gate, synced_dev = rewritten
+        _git(gate._gate_path, "update-ref", f"{_ATTIC_PREFIX}dev/x", synced_dev)
+
+        result = gate.sync()
+
+        assert result["success"] is True
+        (op,) = result["pending"]
+        assert op["branch"] == "dev" and op["lossless"] is True
+        assert _read_refs(gate._gate_path, _ATTIC_PREFIX) == {"dev": synced_dev}
 
 
 class TestApplyPendingOps:
@@ -714,11 +772,12 @@ class TestSelectiveSync:
 
         assert result["pending"] == []
         assert "feature" in _heads(gate._gate_path)
+        assert "feature" in _read_refs(gate._gate_path, _SNAPSHOT_PREFIX)
 
     def test_deletion_stays_pending_when_the_fetch_then_times_out(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """The snapshot entry of a deleted branch is dropped before the fetch of the others."""
+        """A selective sync whose fetch times out moves nothing; the retry still sees the deletion."""
         upstream = _make_upstream(tmp_path)
         _git(upstream, "branch", "feature")
         gate = _make_gate(tmp_path, upstream)
@@ -742,6 +801,32 @@ class TestSelectiveSync:
         (op,) = gate.sync(branches=["feature", "master"])["pending"]
 
         assert op["branch"] == "feature" and op["reason"] == "upstream_delete"
+
+    def test_unfinished_move_makes_the_next_sync_full(self, tmp_path: Path) -> None:
+        """Incoming refs left over make a selective sync fetch and move everything."""
+        upstream = _make_upstream(tmp_path)
+        _git(upstream, "branch", "feature")
+        gate = _make_gate(tmp_path, upstream)
+        gate.sync()
+        _git(upstream, "branch", "-D", "feature")
+        tip = _commit(upstream, "file.txt", "v2\n")
+        _git(upstream, "branch", "extra")  # outside the selection of the retry
+        stale_lock = gate._gate_path / _SNAPSHOT_PREFIX / "feature.lock"
+        stale_lock.touch()  # the move cannot remove 'feature', so nothing moves
+
+        failed = gate.sync()
+
+        assert failed["success"] is False
+        assert _read_refs(gate._gate_path, _INCOMING_PREFIX) != {}
+
+        stale_lock.unlink()
+        retried = gate.sync(branches=["master"])
+
+        assert retried["success"] is True
+        assert _read_refs(gate._gate_path, _SNAPSHOT_PREFIX) == {"master": tip, "extra": tip}
+        assert _read_refs(gate._gate_path, _INCOMING_PREFIX) == {}
+        (op,) = gate.pending_ops()
+        assert op["branch"] == "feature" and op["lossless"] is True
 
 
 class TestMovedTags:
@@ -768,7 +853,9 @@ class TestMovedTags:
         gate.sync()
         _commit(upstream, "file.txt", "v2\n")
         _git(upstream, "tag", "-f", "v1")
-        (gate._gate_path / _SNAPSHOT_PREFIX / "master.lock").touch()  # git cannot move it
+        stale_lock = gate._gate_path / _INCOMING_PREFIX / "master.lock"
+        stale_lock.parent.mkdir(parents=True, exist_ok=True)
+        stale_lock.touch()  # git cannot write this incoming ref
 
         result = gate.sync()
 
@@ -1088,7 +1175,7 @@ class TestUpstreamUrlChanged:
     def test_refused_origin_recording_keeps_the_branch_memory(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """The fetch pruned the snapshot; the attic must hold the tip before anything can fail."""
+        """A refused recording loses no tip: the snapshot keeps it until it moves."""
         upstream = _make_upstream(tmp_path)
         _git(upstream, "branch", "feature")
         _make_gate(tmp_path, upstream).sync()
@@ -1153,6 +1240,138 @@ class TestUpstreamUrlChanged:
         assert retried["success"] is True
         assert _git(gate._gate_path, "config", "remote.origin.url") == str(moved)
         assert [op["branch"] for op in retried["pending"]] == ["feature"]
+
+    def test_half_finished_switch_fetch_changes_nothing(self, tmp_path: Path) -> None:
+        """A fetch that fails half-way changes no snapshot entry and records nothing."""
+        upstream = _make_upstream(tmp_path)
+        _make_gate(tmp_path, upstream).sync()
+        moved = tmp_path / "moved"
+        subprocess.run(
+            ["git", "clone", "-q", str(upstream), str(moved)], check=True, capture_output=True
+        )
+        _git(moved, "branch", "extra")
+        _commit(moved, "file.txt", "v2\n")
+        gate = _make_gate(tmp_path, moved)
+        before = _read_refs(gate._gate_path, _SNAPSHOT_PREFIX)
+        stale_lock = gate._gate_path / _INCOMING_PREFIX / "master.lock"
+        stale_lock.parent.mkdir(parents=True, exist_ok=True)
+        stale_lock.touch()  # git cannot write this incoming ref; it still writes 'extra'
+
+        failed = gate.sync()
+
+        assert failed["success"] is False
+        assert _read_refs(gate._gate_path, _SNAPSHOT_PREFIX) == before
+        assert _git(gate._gate_path, "config", "remote.origin.url") == str(upstream)
+
+        stale_lock.unlink()
+
+        assert gate.sync()["success"] is True
+        assert _git(gate._gate_path, "config", "remote.origin.url") == str(moved)
+
+    def test_refused_recording_keeps_a_branch_that_the_new_upstream_has_below_its_name(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``feature`` of the former upstream survives a failed switch to one with ``feature/x``."""
+        upstream = _make_upstream(tmp_path)
+        _git(upstream, "branch", "feature")
+        gate = _make_gate(tmp_path, upstream)
+        gate.sync()
+        moved = tmp_path / "moved"
+        subprocess.run(
+            ["git", "clone", "-q", str(upstream), str(moved)], check=True, capture_output=True
+        )
+        _git(moved, "branch", "feature/x")  # a clone has no local 'feature'
+        before = _read_refs(gate._gate_path, _SNAPSHOT_PREFIX)
+        with monkeypatch.context() as refusing:
+            _refuse_checked_config_writes(refusing, True)  # the write that records the origin
+            assert _make_gate(tmp_path, moved).sync()["success"] is False
+
+        assert _read_refs(gate._gate_path, _SNAPSHOT_PREFIX) == before
+
+        switched = _make_gate(tmp_path, moved).sync()
+
+        assert switched["success"] is True
+        assert set(_read_refs(gate._gate_path, _SNAPSHOT_PREFIX)) == {"master", "feature/x"}
+        (op,) = switched["pending"]
+        assert op["branch"] == "feature" and op["reason"] == "upstream_delete"
+
+    def test_failed_switch_leaves_no_history_for_the_former_upstream(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A gate-only branch stays gate-only when the operator returns to the former URL."""
+        upstream = _make_upstream(tmp_path)
+        gate = _make_gate(tmp_path, upstream)
+        gate.sync()
+        _agent_push(tmp_path, gate._gate_path, "feat/x")
+        moved = tmp_path / "moved.git"  # holds the gate's own branch tips
+        subprocess.run(
+            ["git", "clone", "-q", "--bare", str(gate._gate_path), str(moved)],
+            check=True,
+            capture_output=True,
+        )
+        before = _read_refs(gate._gate_path, _SNAPSHOT_PREFIX)
+        with monkeypatch.context() as refusing:
+            _refuse_checked_config_writes(refusing, True)  # the write that records the origin
+            assert _make_gate(tmp_path, moved).sync()["success"] is False
+
+        assert _read_refs(gate._gate_path, _SNAPSHOT_PREFIX) == before
+
+        returned = gate.sync()
+
+        assert returned["success"] is True and returned["pending"] == []
+        assert returned["gate_only_branches"] == ["feat/x"]
+
+    def test_failed_switch_keeps_the_attic_as_it_was(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A pending rewrite stays lossless when a switch to an upstream that agrees with the gate fails."""
+        upstream = _make_upstream(tmp_path)
+        _git(upstream, "checkout", "-q", "-b", "dev")
+        _commit(upstream, "dev.txt", "d1\n")
+        _git(upstream, "checkout", "-q", "master")
+        gate = _make_gate(tmp_path, upstream)
+        gate.sync()
+        _git(upstream, "checkout", "-q", "dev")
+        _git(upstream, "commit", "--amend", "-m", "rewritten")
+        _git(upstream, "checkout", "-q", "master")
+        assert [op["lossless"] for op in gate.sync()["pending"]] == [True]
+        moved = tmp_path / "moved.git"  # agrees with the gate on 'dev'
+        subprocess.run(
+            ["git", "clone", "-q", "--bare", str(gate._gate_path), str(moved)],
+            check=True,
+            capture_output=True,
+        )
+        before = _read_refs(gate._gate_path, _ATTIC_PREFIX)
+        with monkeypatch.context() as refusing:
+            _refuse_checked_config_writes(refusing, True)  # the write that records the origin
+            assert _make_gate(tmp_path, moved).sync()["success"] is False
+
+        assert _read_refs(gate._gate_path, _ATTIC_PREFIX) == before
+        (op,) = gate.pending_ops()
+        assert op["branch"] == "dev" and op["lossless"] is True
+
+    def test_switch_to_an_empty_upstream_is_finished_by_a_selective_sync(
+        self, tmp_path: Path
+    ) -> None:
+        """A recorded switch whose snapshot did not move makes the next sync fetch in full."""
+        upstream = _make_upstream(tmp_path)
+        _git(upstream, "branch", "feature")
+        _make_gate(tmp_path, upstream).sync()
+        moved = tmp_path / "moved.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(moved)], check=True)
+        gate = _make_gate(tmp_path, moved)
+        stale_lock = gate._gate_path / _SNAPSHOT_PREFIX / "feature.lock"
+        stale_lock.touch()  # git cannot remove the snapshot entries
+
+        assert gate.sync()["success"] is False
+        assert _git(gate._gate_path, "config", "remote.origin.url") == str(moved)
+
+        stale_lock.unlink()
+        retried = gate.sync(branches=["master"])
+
+        assert retried["success"] is True
+        assert _read_refs(gate._gate_path, _SNAPSHOT_PREFIX) == {}
+        assert {op["branch"] for op in gate.pending_ops()} == {"master", "feature"}
 
     def test_unchanged_url_is_left_alone(self, tmp_path: Path) -> None:
         upstream = _make_upstream(tmp_path)
