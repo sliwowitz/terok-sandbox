@@ -760,6 +760,21 @@ class TestMovedTags:
             assert result["success"] is True
             assert any("v1" in note for note in result["notes"])
 
+    def test_moved_tag_does_not_hide_a_failed_branch_update(self, tmp_path: Path) -> None:
+        """Only a fetch whose every complaint is a moved tag counts as a success."""
+        upstream = _make_upstream(tmp_path)
+        _git(upstream, "tag", "v1")
+        gate = _make_gate(tmp_path, upstream)
+        gate.sync()
+        _commit(upstream, "file.txt", "v2\n")
+        _git(upstream, "tag", "-f", "v1")
+        (gate._gate_path / _SNAPSHOT_PREFIX / "master.lock").touch()  # git cannot move it
+
+        result = gate.sync()
+
+        assert result["success"] is False
+        assert "unable to update local ref" in result["errors"][0]
+
     def test_deleted_upstream_tag_is_kept(self, tmp_path: Path) -> None:
         upstream = _make_upstream(tmp_path)
         _git(upstream, "tag", "v1")

@@ -1956,11 +1956,15 @@ def _only_tag_clobbers(stderr: str) -> bool:
     hand.  That refusal is correct (a gate tag is not sync's to rewrite)
     but must not read as a sync failure, or one moved upstream tag wedges
     the gate permanently.
+
+    Every other complaint makes the fetch a failure: the ``!`` status
+    line of any other ref, such as a snapshot entry that git could not
+    update, and every ``error:`` or ``fatal:`` line.
     """
-    if _TAG_CLOBBER_MARKER not in stderr:
-        return False
-    rejects = [line for line in stderr.splitlines() if "[rejected]" in line]
-    return bool(rejects) and all(_TAG_CLOBBER_MARKER in line for line in rejects)
+    complaints = [
+        line for line in stderr.splitlines() if line.startswith((" !", "error:", "fatal:"))
+    ]
+    return bool(complaints) and all(_TAG_CLOBBER_MARKER in line for line in complaints)
 
 
 def _rejected_tags(stderr: str) -> set[str]:
