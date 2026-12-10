@@ -615,13 +615,19 @@ class GitGate:
         A pre-existing gate whose origin is not *upstream_url* is
         switching upstream.  Its fetch reads the new upstream directly
         and refreshes the whole snapshot, whatever *branches* selects.
-        The origin is recorded only once that fetch succeeded, so it
-        always names the upstream the snapshot describes: a failed switch
-        changes nothing, and the next sync tries it again.  The plan runs
-        before the recording, so the attic already holds what the fetch
-        pruned from the snapshot when the recording itself is refused.
+        The origin is recorded only once that fetch succeeded and the
+        attic holds what it erased, and before the plan changes any gate
+        branch.  A failed switch therefore changes no gate branch: it
+        keeps the recorded origin, and the next sync tries it again.
         A gate without an origin started remoteless and has no mirror
         configuration to normalise.
+
+        The attic is brought up to date right after the fetch, also when
+        the fetch failed or timed out: git may have erased snapshot
+        entries before it gave up, and those tips exist nowhere else.
+        The plan runs only when the fetch and the attic both succeeded.
+        After a refused attic write, the snapshot holds the entry that
+        the attic put back, and a plan would read that old tip.
 
         Any exception collapses into ``errors``: sync is a boundary the
         TUI poller and CLI call in loops, and a transient git hiccup must
@@ -646,19 +652,22 @@ class GitGate:
                     _ensure_gate_protection(gate_dir)
             switching = recorded != [origin]
             old_snapshot = _read_refs(gate_dir, _SNAPSHOT_PREFIX)
-            fetch_error = (
-                self._fetch_upstream(env, None, notes, source=(origin, _FETCH_REFSPEC))
-                if switching
-                else self._fetch_upstream(env, branches, notes)
-            )
+            try:
+                fetch_error = (
+                    self._fetch_upstream(env, None, notes, source=(origin, _FETCH_REFSPEC))
+                    if switching
+                    else self._fetch_upstream(env, branches, notes)
+                )
+            finally:
+                errors += self._update_attic(old_snapshot)
             if fetch_error is not None:
                 errors.append(fetch_error)
-            else:
+            if not errors:
+                if switching:
+                    notes.append(_record_origin(gate_dir, origin, adopted=not recorded))
                 applied, pending, gate_only = self._plan_and_apply_safe_ops(
                     old_snapshot, branches, first_sync=migrated, notes=notes
                 )
-                if switching:
-                    notes.append(_record_origin(gate_dir, origin, adopted=not recorded))
         except subprocess.TimeoutExpired:
             errors.append("Sync timed out")
         except Exception as e:  # noqa: BLE001 - boundary: report; don't crash callers
@@ -796,7 +805,6 @@ class GitGate:
             else:
                 pending.append(cast("PendingOp", op))
 
-        self._update_attic(old_snapshot, new_snapshot, heads)
         return applied, pending, gate_only
 
     def _classify_branch(
@@ -910,9 +918,7 @@ class GitGate:
             return f"skipped {op['kind']} of {op['branch']}: ref moved during sync"
         return None
 
-    def _update_attic(
-        self, old_snapshot: dict[str, str], new_snapshot: dict[str, str], heads: dict[str, str]
-    ) -> None:
+    def _update_attic(self, old_snapshot: dict[str, str]) -> list[str]:
         """Maintain the attic — provenance memory for branches gone pending.
 
         A pruning, force-updating fetch erases the snapshot entry that
@@ -923,8 +929,25 @@ class GitGate:
         pre-fetch tip the first time a branch goes pending (first writer
         wins) and drops it once the branch is resolved: gate and upstream
         agree again (equal or fast-forwardable), or the gate head is gone.
+
+        *old_snapshot* is the snapshot from before the fetch.  Returns the
+        writes that git refused.  A tip that cannot enter the attic goes
+        back into the snapshot: the next sync then sees the branch change
+        again and records it.
         """
-        attic = _read_refs(self._gate_path, _ATTIC_PREFIX)
+        gate_dir = self._gate_path
+        new_snapshot = _read_refs(gate_dir, _SNAPSHOT_PREFIX)
+        heads = _read_refs(gate_dir, _HEADS_PREFIX)
+        attic = _read_refs(gate_dir, _ATTIC_PREFIX)
+        refused: list[str] = []
+
+        def written(*entry: str) -> bool:
+            """Run one ``update-ref`` on the attic; keep git's complaint if it refuses."""
+            result = _git(gate_dir, "update-ref", *entry)
+            if result.returncode != 0:
+                refused.append(f"attic update failed: {result.stderr.strip()}")
+            return result.returncode == 0
+
         for branch, gate_sha in heads.items():
             upstream_sha = new_snapshot.get(branch)
             resolved = upstream_sha is not None and (
@@ -932,11 +955,13 @@ class GitGate:
             )
             if resolved:
                 if branch in attic:
-                    _git(self._gate_path, "update-ref", "-d", f"{_ATTIC_PREFIX}{branch}")
+                    written("-d", f"{_ATTIC_PREFIX}{branch}")
             elif branch not in attic and (old_sha := old_snapshot.get(branch)) is not None:
-                _git(self._gate_path, "update-ref", f"{_ATTIC_PREFIX}{branch}", old_sha)
+                if not written(f"{_ATTIC_PREFIX}{branch}", old_sha):
+                    _git(gate_dir, "update-ref", f"{_SNAPSHOT_PREFIX}{branch}", old_sha)
         for branch in attic.keys() - heads.keys():
-            _git(self._gate_path, "update-ref", "-d", f"{_ATTIC_PREFIX}{branch}")
+            written("-d", f"{_ATTIC_PREFIX}{branch}")
+        return refused
 
     def pending_ops(self) -> list[PendingOp]:
         """Recompute the pending destructive ops without touching the network.
