@@ -350,8 +350,10 @@ class ShieldManager:
 
         Raises:
             RuntimeError: Sandbox's, when the kill-switch is set; shield's,
-                when the running ruleset is not one it recognises, or when
-                the container's dnsmasq does not take the new config.
+                when the running ruleset is not one it recognises, when the
+                rebuild fails, or when the container's dnsmasq does not take
+                the new config.  Once the policy is written, shield's
+                message says that a restart applies it.
             ValueError: When an entry carries a port shield would not enforce.
         """
         if self.disabled:
