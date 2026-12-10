@@ -22,6 +22,7 @@ from terok_shield import (
     HarvestReport,
     NftNotFoundError,
     OverrideRevocation,
+    PrivateRangeRefusal,
     RotationRisk,
     SecurityTierRefusal,
     Shield,
@@ -47,6 +48,7 @@ from tests.constants import (
     FAKE_CONTAINER_ID,
     FAKE_CONTAINER_SHORT_ID,
     GATE_PORT,
+    LAN_HOST_IP,
     MOCK_BASE,
     MOCK_CONFIG_ROOT,
     MOCK_HOST_BIN,
@@ -348,6 +350,41 @@ def test_disabled_refresh_is_noop_with_warning() -> None:
     with patch.object(ShieldManager, "shield", new=mock_shield), pytest.warns(UserWarning):
         manager.refresh("ctr")
     mock_shield.refresh.assert_not_called()
+
+
+def test_reload_threads_tiers_into_shield_and_returns_the_posture_kept() -> None:
+    """ShieldManager.reload hands the current tiers to Shield.reload and passes its answer back."""
+    mock_shield = make_mock_shield()
+    mock_shield.reload.return_value = ShieldState.DOWN
+    manager = ShieldManager(MOCK_TASK_DIR, SandboxConfig())
+    with patch.object(ShieldManager, "shield", new=mock_shield):
+        held = manager.reload(
+            "ctr",
+            security_deny=("api.anthropic.com",),
+            provider_allow=("telemetry.example",),
+            project_allow=("github.com",),
+            override=("api.foo.com",),
+        )
+    assert held is ShieldState.DOWN
+    mock_shield.reload.assert_called_once_with(
+        "ctr",
+        security_deny=("api.anthropic.com",),
+        provider_allow=("telemetry.example",),
+        project_allow=("github.com",),
+        override=("api.foo.com",),
+    )
+
+
+def test_disabled_reload_refuses_instead_of_passing_for_one_made() -> None:
+    """The kill-switch refuses a reload: an operator's change is never dropped in silence."""
+    mock_shield = MagicMock(spec=Shield)
+    manager = ShieldManager(MOCK_TASK_DIR, SandboxConfig(shield_disabled=True))
+    with (
+        patch.object(ShieldManager, "shield", new=mock_shield),
+        pytest.raises(RuntimeError, match="no policy to reload"),
+    ):
+        manager.reload("ctr", project_allow=("github.com",))
+    mock_shield.reload.assert_not_called()
 
 
 def test_status_defaults() -> None:
@@ -734,12 +771,15 @@ def test_allow_delegates_and_returns_the_allow_result() -> None:
             SecurityTierRefusal(SECURITY_TIER_DOMAIN, entry=SECURITY_TIER_DOMAIN),
             id="security-tier-refusal",
         ),
+        pytest.param(
+            PrivateRangeRefusal(LAN_HOST_IP, address=LAN_HOST_IP), id="private-range-refusal"
+        ),
         pytest.param(ShieldNeedsSetup("wildcards need the live tier"), id="static-tier-wildcard"),
     ],
 )
 def test_allow_lets_shields_refusals_through_unchanged(error: Exception) -> None:
-    """The security tier's refusal reaches the caller as shield raised it — the very object,
-    so the promotion engine can name the entry that refused and offer the break-glass."""
+    """A refusal reaches the caller as shield raised it — the very object, so the promotion
+    engine can name the entry or the address that refused and offer the way through."""
     mock_shield = make_mock_shield()
     mock_shield.allow.side_effect = error
     manager = ShieldManager(MOCK_TASK_DIR, SandboxConfig())
@@ -823,6 +863,17 @@ def test_inspect_reads_the_live_ruleset_even_under_the_kill_switch(disabled: boo
     with patch.object(ShieldManager, "shield", new=mock_shield):
         assert manager.inspect("ctr") is reading
     mock_shield.inspect.assert_called_once_with("ctr")
+
+
+@pytest.mark.parametrize("disabled", [False, True], ids=["enabled", "kill-switch"])
+def test_rules_lists_the_live_ruleset_even_under_the_kill_switch(disabled: bool) -> None:
+    """The listing is shield's own, handed back untouched; the switch does not stop the read."""
+    mock_shield = make_mock_shield()
+    mock_shield.rules.return_value = "table inet terok_shield {}"
+    manager = ShieldManager(MOCK_TASK_DIR, SandboxConfig(shield_disabled=disabled))
+    with patch.object(ShieldManager, "shield", new=mock_shield):
+        assert manager.rules("ctr") == "table inet terok_shield {}"
+    mock_shield.rules.assert_called_once_with("ctr")
 
 
 # ── File reads: no Shield wire-up, kill-switch or not ────────────────────

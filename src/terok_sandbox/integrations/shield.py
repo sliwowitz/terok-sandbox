@@ -52,6 +52,7 @@ from terok_shield import (
     HarvestReport,
     HooksInstaller,
     OverrideRevocation,
+    PrivateRangeRefusal,  # noqa: F401 - re-exported; ``allow`` lets it propagate unchanged
     RotationRisk,
     SecurityTierRefusal,  # noqa: F401 - re-exported; ``allow`` lets it propagate unchanged
     Shield,
@@ -62,6 +63,7 @@ from terok_shield import (
     ShieldState,  # noqa: F401 - re-exported
     recorded_container_id,
     recorded_rotation_risk,
+    validate_project_allow,  # noqa: F401 - re-exported; the rule a project allow obeys
     validate_target,  # noqa: F401 - re-exported for callers that keep host lists of their own
 )
 from terok_shield.container import (
@@ -152,8 +154,8 @@ class ShieldManager:
       (``pre_start``, ``refresh``, ``up``, ``down``) short-circuit —
       refusing would fail every launch; the environment probe
       (``check_environment``) answers from the configuration alone;
-    * changes an operator asks for that widen egress (``bypass``,
-      ``allow``, ``override``) refuse with [`RuntimeError`][RuntimeError] —
+    * changes an operator asks for that can widen egress (``bypass``,
+      ``allow``, ``override``, ``reload``) refuse with [`RuntimeError`][RuntimeError] —
       sandbox opens nothing while the switch is set, and a change silently
       dropped would read as one made;
     * changes that only narrow it (``bypass_off``, ``revoke_override``)
@@ -162,7 +164,7 @@ class ShieldManager:
       and a close silently dropped would leave a door open that reads as
       shut.  On a container launched under the switch shield itself
       refuses, since there is nothing to close;
-    * reads of the live ruleset (``state``, ``inspect``,
+    * reads of the live ruleset (``state``, ``inspect``, ``rules``,
       ``bypass_remaining``) and of the audit log (``harvest``) always run,
       for the same reason: such a container keeps its rules and its record;
     * file reads (``dns_tier``, ``rotation_risk``, ``container_short_id``)
@@ -318,6 +320,52 @@ class ShieldManager:
             override=override,
         )
 
+    def reload(
+        self,
+        container: str,
+        *,
+        security_deny: tuple[str, ...] = (),
+        provider_allow: tuple[str, ...] = (),
+        project_allow: tuple[str, ...] = (),
+        override: tuple[str, ...] = (),
+    ) -> ShieldState:
+        """Apply the orchestrator's current policy to the container now, in the posture it holds.
+
+        Same tier data and owns-and-clears semantics as
+        [`pre_start`][terok_sandbox.integrations.shield.ShieldManager.pre_start].
+        Shield authors the bundle as
+        [`refresh`][terok_sandbox.integrations.shield.ShieldManager.refresh]
+        does, with every name resolved again, and a running container takes
+        it at once: its ruleset is rebuilt from the bundle as what it was —
+        UP, DOWN or DISENGAGED — and its allow sets hold the seeds of the new
+        policy until the workload's next lookups.  So a reload gives a
+        running container what its next restart would: a live break-glass
+        override ends, the task's runtime overlay stays.
+
+        Returns the posture the container holds, which a reload never
+        changes; ``OFFLINE`` says the policy waits for the next start.
+
+        Kill-switch: refuses with [`RuntimeError`][RuntimeError] — an
+        operator's change, and one silently dropped would read as one made.
+
+        Raises:
+            RuntimeError: Sandbox's, when the kill-switch is set; shield's,
+                when the running ruleset is not one it recognises, when the
+                rebuild fails, or when the container's dnsmasq does not take
+                the new config.  Once the policy is written, shield's
+                message says that a restart applies it.
+            ValueError: When an entry carries a port shield would not enforce.
+        """
+        if self.disabled:
+            raise RuntimeError("shield is disabled — there is no policy to reload")
+        return self.shield.reload(
+            container,
+            security_deny=security_deny,
+            provider_allow=provider_allow,
+            project_allow=project_allow,
+            override=override,
+        )
+
     def up(self, container: str, container_id: str) -> None:
         """Set shield to deny-all mode for a running container.
 
@@ -420,15 +468,22 @@ class ShieldManager:
         ``SecurityTierRefusal``, propagated unchanged, and nothing is granted.
         Only a break-glass
         [`override`][terok_sandbox.integrations.shield.ShieldManager.override]
-        gets past that tier.  The refusal is a ``RuntimeError`` subclass, so a
-        caller that also handles the kill-switch refusal below catches it
-        first.  A ``*.`` target on a DNS tier that resolves names once raises
-        shield's ``ShieldNeedsSetup``, also unchanged.
+        gets past that tier.  A target that is an address in a private range,
+        or resolves to one, raises shield's ``PrivateRangeRefusal`` the same
+        way: the allow would open nothing, and a project allow or an override
+        opens it.  One case is no refusal: when the operator's own runtime
+        deny holds such a target, the allow lifts that deny and grants
+        nothing.  Both refusals are ``RuntimeError`` subclasses, so a caller
+        that also handles the kill-switch refusal below catches them first.
+        A ``*.`` target on a DNS tier that resolves names once raises shield's
+        ``ShieldNeedsSetup``, also unchanged.
 
         The returned ``AllowResult`` says how the grant landed: ``live`` with
         the addresses the running ruleset admits now — empty means nothing was
         allowed, and a caller must report it so — or not live, recorded in the
-        task's runtime overlay for its next start to apply.
+        task's runtime overlay for its next start to apply.  A result that
+        says ``lifted`` is the lift of a deny: it granted nothing, and
+        ``live`` says whether the lift reached the running ruleset.
 
         Kill-switch: refuses with [`RuntimeError`][RuntimeError], like
         [`bypass`][terok_sandbox.integrations.shield.ShieldManager.bypass] —
@@ -550,6 +605,21 @@ class ShieldManager:
         container started before the switch was thrown keeps its live rules.
         """
         return self.shield.inspect(container)
+
+    def rules(self, container: str) -> str:
+        """The nft ruleset in force for a running container, as ``nft`` lists it.
+
+        The shield's whole table: its chains, and its sets with the addresses
+        they hold now — what the policy came to in the kernel, for an operator
+        asking why a destination is refused or reached.  Empty when the
+        container has no such table: it is stopped, or was launched with the
+        shield off.
+
+        Kill-switch: reads anyway, like
+        [`state`][terok_sandbox.integrations.shield.ShieldManager.state] — a
+        container started before the switch was thrown keeps its live rules.
+        """
+        return self.shield.rules(container)
 
     # ── Configuration probes ────────────────────────────
 

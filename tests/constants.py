@@ -102,6 +102,9 @@ PROMOTED_DOMAIN = "registry.example.com"
 SECURITY_TIER_DOMAIN = "api.provider.example.com"
 """A vault-relayed provider host: the t20 security tier refuses it, an override reaches it."""
 
+LAN_HOST_IP = "192.168.1.50"
+"""An RFC 1918 address standing in for a host on the operator's LAN: a live allow refuses it."""
+
 FAKE_CONTAINER_ID = "0123456789AB" + "cdef" * 13
 """A full 64-hex podman container id, in mixed case podman itself never writes."""
 

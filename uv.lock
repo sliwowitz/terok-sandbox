@@ -2724,7 +2724,7 @@ requires-dist = [
     { name = "ruamel-yaml", specifier = "==0.19.1" },
     { name = "sqlcipher3", specifier = "==0.6.5" },
     { name = "terok-clearance", specifier = ">=0.8.3,<0.9.0" },
-    { name = "terok-shield", specifier = ">=0.10.0,<0.11.0" },
+    { name = "terok-shield", url = "https://github.com/terok-ai/terok-shield/releases/download/v0.10.1a1/terok_shield-0.10.1a1-py3-none-any.whl" },
     { name = "terok-util", specifier = ">=0.5.0,<0.6.0" },
 ]
 
@@ -2759,16 +2759,22 @@ test = [
 
 [[package]]
 name = "terok-shield"
-version = "0.10.0"
-source = { registry = "https://pypi.org/simple" }
+version = "0.10.1a1"
+source = { url = "https://github.com/terok-ai/terok-shield/releases/download/v0.10.1a1/terok_shield-0.10.1a1-py3-none-any.whl" }
 dependencies = [
     { name = "pydantic" },
     { name = "pyyaml" },
     { name = "terok-util" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/c4/c9/c7f82def19d580c2c73ff07bfa82c59768ad92a8ea563c8e2584579ee9f6/terok_shield-0.10.0.tar.gz", hash = "sha256:0bc81cbc9a728c93f305af48f60d2e49333cf7a6b3b0ff80c5f5814366d93a64", size = 622692, upload-time = "2026-11-17T03:07:05.528Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/70/01/505cc5450ef6d75813aa3666b1ce97df8e1ed756b371446f6e9c8e630e52/terok_shield-0.10.0-py3-none-any.whl", hash = "sha256:3657c4fb8cf2edc5fdccdcb32ba81a032c9822986332371c8a20546c229d3ca9", size = 234673, upload-time = "2026-11-17T03:07:04.095Z" },
+    { url = "https://github.com/terok-ai/terok-shield/releases/download/v0.10.1a1/terok_shield-0.10.1a1-py3-none-any.whl", hash = "sha256:273688fa612a8bbf4da3ae2fc9f21f6d9fef30d6d118d66554d8f78e2539309e" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "pydantic", specifier = "~=2.13" },
+    { name = "pyyaml", specifier = "~=6.0" },
+    { name = "terok-util", specifier = ">=0.5.0,<0.6.0" },
 ]
 
 [[package]]

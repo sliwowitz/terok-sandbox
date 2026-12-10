@@ -49,6 +49,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
     from .config_schema import ClearanceMode
+    from .integrations.shield import ShieldState
     from .runtime import Container, ContainerRemoveResult
     from .vault.ssh.manager import SSHManager
 
@@ -669,6 +670,40 @@ class Sandbox:
             self._cfg,
             runtime=ShieldRuntime.from_runtime_name(runtime),
         ).refresh(
+            container,
+            security_deny=security_deny,
+            provider_allow=provider_allow,
+            project_allow=project_allow,
+            override=override,
+        )
+
+    def shield_reload(
+        self,
+        container: str,
+        task_dir: Path,
+        *,
+        runtime: str | None = None,
+        security_deny: tuple[str, ...] = (),
+        provider_allow: tuple[str, ...] = (),
+        project_allow: tuple[str, ...] = (),
+        override: tuple[str, ...] = (),
+    ) -> ShieldState:
+        """Apply the current shield policy to a container that keeps running.
+
+        Same tier data and *runtime* mapping as
+        [`shield_refresh`][terok_sandbox.Sandbox.shield_refresh], which
+        recomputes the bundle for the next start.  A reload also rebuilds
+        the running ruleset from it, in the posture the container holds, and
+        returns that posture (see
+        [`ShieldManager.reload`][terok_sandbox.ShieldManager.reload]).
+        """
+        from .integrations.shield import ShieldManager, ShieldRuntime
+
+        return ShieldManager(
+            task_dir,
+            self._cfg,
+            runtime=ShieldRuntime.from_runtime_name(runtime),
+        ).reload(
             container,
             security_deny=security_deny,
             provider_allow=provider_allow,
