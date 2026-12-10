@@ -517,6 +517,18 @@ class TestGateHeadSelfHeal:
         ):
             assert _query_upstream_head_ref("/tmp/terok-testing/gate/proj.git", env={}) is None
 
+    def test_query_upstream_head_timeout_yields_none(self) -> None:
+        """An upstream that does not answer in time counts as unreachable."""
+        import subprocess
+
+        from terok_sandbox.gate.mirror import _query_upstream_head_ref
+
+        with patch(
+            "terok_sandbox.gate.mirror.subprocess.run",
+            side_effect=subprocess.TimeoutExpired("git", 30),
+        ):
+            assert _query_upstream_head_ref("/tmp/terok-testing/gate/proj.git", env={}) is None
+
     def test_dangling_head_unreachable_upstream_reports_error(self, tmp_path: Path) -> None:
         """When the default branch cannot be determined, heal returns an error."""
         import subprocess
