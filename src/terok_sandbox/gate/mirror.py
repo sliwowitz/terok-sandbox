@@ -683,7 +683,8 @@ class GitGate:
                     else {b: sha for b, sha in old_snapshot.items() if b not in selection}
                     | incoming
                 )
-                errors += self._remember_pending(old_snapshot, new_snapshot)
+                heads = _read_refs(gate_dir, _HEADS_PREFIX)
+                errors += self._remember_pending(old_snapshot, new_snapshot, heads)
                 if not errors:
                     if switching:
                         notes.append(_record_origin(gate_dir, origin, adopted=not recorded))
@@ -691,7 +692,7 @@ class GitGate:
                     if held != origin:
                         _git(gate_dir, "config", _SNAPSHOT_ORIGIN_KEY, origin, check=True)
                     applied, pending, gate_only = self._plan_and_apply_safe_ops(
-                        old_snapshot, branches, first_sync=migrated, notes=notes
+                        old_snapshot, heads, branches, first_sync=migrated, notes=notes
                     )
                     errors += self._forget_resolved()
         except subprocess.TimeoutExpired:
@@ -779,6 +780,7 @@ class GitGate:
     def _plan_and_apply_safe_ops(
         self,
         old_snapshot: dict[str, str],
+        heads: dict[str, str],
         branches: list[str] | None,
         *,
         first_sync: bool,
@@ -794,6 +796,13 @@ class GitGate:
         than clobbering the push).  Everything destructive is returned as
         pending.
 
+        *heads* is the sample of the gate heads that the attic was brought
+        up to date from, so every proposal of this sync has the attic
+        entry that
+        [`pending_ops`][terok_sandbox.gate.mirror.GitGate.pending_ops]
+        needs to make it again.  A head that an agent creates after the
+        sample waits for the next sync.
+
         *first_sync* marks the one sync right after migrating a mirror
         gate: with no snapshot memory, heads absent upstream are surfaced
         once as ``unknown_provenance`` pending deletes so stale
@@ -802,7 +811,6 @@ class GitGate:
         """
         gate_dir = self._gate_path
         new_snapshot = _read_refs(gate_dir, _SNAPSHOT_PREFIX)
-        heads = _read_refs(gate_dir, _HEADS_PREFIX)
         attic = _read_refs(gate_dir, _ATTIC_PREFIX)
         restrict = set(branches) if branches else None
 
@@ -949,7 +957,7 @@ class GitGate:
         return None
 
     def _remember_pending(
-        self, old_snapshot: dict[str, str], new_snapshot: dict[str, str]
+        self, old_snapshot: dict[str, str], new_snapshot: dict[str, str], heads: dict[str, str]
     ) -> list[str]:
         """Record in the attic the tips that the snapshot's next move erases.
 
@@ -964,6 +972,7 @@ class GitGate:
         happens or not: any later move away from the same snapshot would
         record the same one.
 
+        *heads* is the sample of the gate heads that the plan reads too.
         Entries of gate heads that are gone go first: such an entry is
         never read again, and its name (``feature/x``) may block the entry
         of a new one (``feature``).  Returns the writes that git refused;
@@ -971,7 +980,6 @@ class GitGate:
         again.
         """
         gate_dir = self._gate_path
-        heads = _read_refs(gate_dir, _HEADS_PREFIX)
         attic = _read_refs(gate_dir, _ATTIC_PREFIX)
         refused: list[str] = []
         for branch in sorted(attic.keys() - heads.keys()):

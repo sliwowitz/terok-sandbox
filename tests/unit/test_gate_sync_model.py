@@ -320,6 +320,27 @@ class TestPendingDeletes:
         assert op["lossless"] is True
         assert set(_read_refs(gate._gate_path, _SNAPSHOT_PREFIX)) == {"master", "feature/x"}
 
+    def test_push_during_sync_waits_for_the_next_sync(
+        self, synced: tuple[Path, GitGate], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The attic and the plan read one sample of the gate heads: the report matches pending_ops."""
+        upstream, gate = synced
+        old_tip = _heads(gate._gate_path)["feature"]
+        _git(gate._gate_path, "update-ref", "-d", "refs/heads/feature")
+        _git(upstream, "branch", "-D", "feature")
+        real_move = mirror._move_snapshot
+
+        def push_then_move(gate_dir: Path | str, old: dict[str, str], new: dict[str, str]) -> None:
+            _git(gate._gate_path, "update-ref", "refs/heads/feature", old_tip)  # an agent push
+            real_move(gate_dir, old, new)
+
+        monkeypatch.setattr(mirror, "_move_snapshot", push_then_move)
+
+        result = gate.sync()
+
+        assert result["success"] is True
+        assert result["pending"] == gate.pending_ops()
+
     def test_refused_attic_write_fails_the_sync_and_is_retried(
         self, synced: tuple[Path, GitGate]
     ) -> None:
