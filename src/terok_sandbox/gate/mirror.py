@@ -637,11 +637,13 @@ class GitGate:
         A pre-existing gate whose origin is not *upstream_url* is
         switching upstream.  It fetches everything from the new upstream
         directly.  Once that fetch succeeded and the attic is ready, it
-        records the new origin, and then the snapshot moves.  A switch
-        that fails before its recording changes no gate branch and no
-        snapshot entry; it keeps the recorded origin, and the next sync
-        tries it again.  A gate without an origin started remoteless and
-        has no mirror configuration to normalise.
+        records the new origin, and then the snapshot moves.  Between the
+        two, [`pending_ops`][terok_sandbox.gate.mirror.GitGate.pending_ops]
+        proposes nothing.  A switch that fails before its recording
+        changes no gate branch and no snapshot entry; it keeps the
+        recorded origin, and the next sync tries it again.  A gate without
+        an origin started remoteless and has no mirror configuration to
+        normalise.
 
         Any exception collapses into ``errors``: sync is a boundary the
         TUI poller and CLI call in loops, and a transient git hiccup must
@@ -1014,8 +1016,13 @@ class GitGate:
         dialogs can refresh cheaply (no fetch, no SSH signer).  The one
         thing this cannot see is the one-shot ``unknown_provenance`` batch
         a migration sync reports.
+
+        It proposes nothing between a switch and the sync that completes
+        the move of the snapshot to the new upstream: the switch records
+        the new origin before the snapshot moves, so until then the
+        snapshot holds entries of the former upstream.
         """
-        if not self._gate_path.exists():
+        if not self._gate_path.exists() or not _snapshot_settled(self._gate_path):
             return []
         snapshot = _read_refs(self._gate_path, _SNAPSHOT_PREFIX)
         attic = _read_refs(self._gate_path, _ATTIC_PREFIX)
@@ -1058,10 +1065,19 @@ class GitGate:
         old tip is first saved under ``refs/terok/backup/`` so even an
         approved mistake is one ``update-ref`` away from recovery.
 
+        Applies nothing while the snapshot holds entries of a former
+        upstream (see
+        [`pending_ops`][terok_sandbox.gate.mirror.GitGate.pending_ops]):
+        an op proposed from them may point at that upstream's tips.
+
         Finishes with the same HEAD-alignment and clone-cache refresh a
         sync performs — deleting the branch HEAD points at is precisely
         when healing matters.
         """
+        if ops and not _snapshot_settled(self._gate_path):
+            incomplete = "the gate's upstream snapshot is incomplete; sync the gate first"
+            return {"success": False, "applied": [], "backups": {}, "errors": [incomplete]}
+
         applied: list[AppliedOp] = []
         backups: dict[str, str] = {}
         errors: list[str] = []
@@ -1896,6 +1912,21 @@ def _move_snapshot(gate_dir: Path | str, old: dict[str, str], new: dict[str, str
         result = _git(gate_dir, "update-ref", "--stdin", input_text="\n".join(commands) + "\n")
         if result.returncode != 0:
             raise RuntimeError(f"snapshot update failed: {result.stderr.strip()}")
+
+
+def _snapshot_settled(gate_dir: Path | str) -> bool:
+    """Return whether every snapshot entry comes from the recorded origin.
+
+    ``terok.snapshotOrigin`` names the origin that the snapshot last
+    moved to in full.  A switch records the new origin before the
+    snapshot moves to it, so until the move completes the key names the
+    former origin.  A gate last synced before the key existed has none:
+    its snapshot comes from its recorded origin, unless a move did not
+    finish and left incoming refs behind.
+    """
+    if not (held := _git(gate_dir, "config", "--get", _SNAPSHOT_ORIGIN_KEY).stdout.strip()):
+        return not _read_refs(gate_dir, _INCOMING_PREFIX)
+    return _git(gate_dir, "config", "--get-all", "remote.origin.url").stdout.splitlines() == [held]
 
 
 def _write_attic(gate_dir: Path | str, *entry: str) -> list[str]:

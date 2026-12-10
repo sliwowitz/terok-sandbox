@@ -26,6 +26,7 @@ from terok_sandbox.gate.mirror import (
     _BACKUP_STAMP_FORMAT,
     _FETCH_REFSPEC,
     _INCOMING_PREFIX,
+    _SNAPSHOT_ORIGIN_KEY,
     _SNAPSHOT_PREFIX,
     GitGate,
     PendingOp,
@@ -1372,6 +1373,50 @@ class TestUpstreamUrlChanged:
         assert retried["success"] is True
         assert _read_refs(gate._gate_path, _SNAPSHOT_PREFIX) == {}
         assert {op["branch"] for op in gate.pending_ops()} == {"master", "feature"}
+
+    @pytest.mark.parametrize("synced_before_the_key", [False, True])
+    def test_unsettled_switch_offers_and_applies_nothing(
+        self, tmp_path: Path, synced_before_the_key: bool
+    ) -> None:
+        """No proposal of the former upstream stands between the recording and the move.
+
+        A gate last synced before ``terok.snapshotOrigin`` existed keeps its
+        proposals until a switch starts.
+        """
+        upstream = _make_upstream(tmp_path)
+        _git(upstream, "checkout", "-q", "-b", "dev")
+        _commit(upstream, "dev.txt", "d1\n")
+        _git(upstream, "checkout", "-q", "master")
+        gate = _make_gate(tmp_path, upstream)
+        gate.sync()
+        _git(upstream, "checkout", "-q", "dev")
+        _git(upstream, "commit", "--amend", "-m", "rewritten")
+        _git(upstream, "checkout", "-q", "master")
+        stale = gate.sync()["pending"]
+        assert [op["kind"] for op in stale] == ["force_update"]
+        if synced_before_the_key:
+            _git(gate._gate_path, "config", "--unset", _SNAPSHOT_ORIGIN_KEY)
+        assert gate.pending_ops() == stale
+        moved = tmp_path / "moved.git"  # agrees with the gate on 'dev'
+        subprocess.run(
+            ["git", "clone", "-q", "--bare", str(gate._gate_path), str(moved)],
+            check=True,
+            capture_output=True,
+        )
+        switched = _make_gate(tmp_path, moved)
+        stale_lock = gate._gate_path / _SNAPSHOT_PREFIX / "dev.lock"
+        stale_lock.touch()  # the snapshot cannot move to the new upstream's 'dev'
+
+        assert switched.sync()["success"] is False
+        assert _git(gate._gate_path, "config", "remote.origin.url") == str(moved)
+        assert switched.pending_ops() == []
+        refused = switched.apply_pending_ops(stale)
+        assert refused["success"] is False and refused["applied"] == []
+
+        stale_lock.unlink()
+
+        assert switched.sync()["success"] is True
+        assert switched.pending_ops() == []
 
     def test_unchanged_url_is_left_alone(self, tmp_path: Path) -> None:
         upstream = _make_upstream(tmp_path)
