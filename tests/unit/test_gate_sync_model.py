@@ -1506,7 +1506,7 @@ class TestOverlappingSyncs:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         upstream = _make_upstream(tmp_path)
-        gate = _make_gate(tmp_path, upstream)
+        gate = _make_gate(tmp_path, upstream, clone_cache_base=tmp_path / "cache")
 
         def second_sync_would_wait() -> bool:
             with gate._lock_path.open("a") as lock:
@@ -1516,17 +1516,24 @@ class TestOverlappingSyncs:
                     return True
             return False
 
-        real_sync_core = GitGate._sync_from_upstream
-        waits: list[bool] = []
+        phases = ("_sync_from_upstream", "_align_gate_head", "_refresh_clone_cache")
+        locked: list[str] = []
 
-        def watched_sync_core(self: GitGate, *args: object, **kwargs: object) -> object:
-            waits.append(second_sync_would_wait())
-            return real_sync_core(self, *args, **kwargs)  # type: ignore[arg-type]
+        def watch(phase: str) -> None:
+            real = getattr(GitGate, phase)
 
-        monkeypatch.setattr(GitGate, "_sync_from_upstream", watched_sync_core)
+            def watched(self: GitGate, *args: object, **kwargs: object) -> object:
+                if second_sync_would_wait():
+                    locked.append(phase)
+                return real(self, *args, **kwargs)
+
+            monkeypatch.setattr(GitGate, phase, watched)
+
+        for phase in phases:
+            watch(phase)
 
         assert gate.sync()["success"] is True
-        assert waits == [True]
+        assert locked == list(phases)
         assert second_sync_would_wait() is False
 
 
