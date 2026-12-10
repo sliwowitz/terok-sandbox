@@ -79,6 +79,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import fcntl
 import logging
 import os
 import re
@@ -87,7 +88,7 @@ import shutil
 import subprocess  # nosec B404 - driving git for upstream mirror operations
 import tempfile
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -453,6 +454,31 @@ class GitGate:
         if self._validate_gate_fn:
             self._validate_gate_fn(self._scope)
 
+    @property
+    def _lock_path(self) -> Path:
+        """The file whose lock serialises the syncs of this gate.
+
+        It lives beside the gate, not inside it: a sync may create the
+        gate directory, or remove it and create it again.
+        """
+        return self._gate_path.with_name(f".{self._gate_path.name}.lock")
+
+    @contextlib.contextmanager
+    def _one_sync_at_a_time(self) -> Iterator[None]:
+        """Hold this gate's sync lock; a second sync of the gate waits here.
+
+        A sync reads the snapshot, replaces it, and plans from the
+        difference.  Two syncs that interleave those steps plan from each
+        other's snapshot, and one of them may fetch from another upstream.
+        The lock is an advisory ``flock``, so it also holds between
+        processes (the TUI poller and a CLI sync) and between threads.
+        Closing the file releases it: a holder that dies cannot strand it.
+        """
+        self._lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with self._lock_path.open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
     def sync(
         self,
         branches: list[str] | None = None,
@@ -496,9 +522,16 @@ class GitGate:
         from-scratch recovery.  This is the one path that still discards
         gate-local work, which is exactly why it hides behind an explicit
         operator flag and never runs implicitly.
+
+        One sync runs per gate at a time.  A second one, from any process
+        or thread, waits until the first is done.
         """
         self._validate_gate()
+        with self._one_sync_at_a_time():
+            return self._sync(branches, force_reinit)
 
+    def _sync(self, branches: list[str] | None, force_reinit: bool) -> GateSyncResult:
+        """Do the work of [`sync`][terok_sandbox.gate.mirror.GitGate.sync] under the gate's lock."""
         gate_dir = self._gate_path
         gate_exists = gate_dir.exists()
         gate_dir.parent.mkdir(parents=True, exist_ok=True)

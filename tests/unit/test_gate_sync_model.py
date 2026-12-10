@@ -13,6 +13,7 @@ may delete or overwrite it without the operator saying so.
 
 from __future__ import annotations
 
+import fcntl
 import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -1026,6 +1027,37 @@ class TestUpstreamUrlChanged:
 
         assert result["success"] is True and result["notes"] == []
         assert _heads(gate._gate_path)["master"] == tip
+
+
+class TestOverlappingSyncs:
+    """One sync runs per gate at a time."""
+
+    def test_sync_holds_the_gate_lock_until_it_is_done(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        upstream = _make_upstream(tmp_path)
+        gate = _make_gate(tmp_path, upstream)
+
+        def second_sync_would_wait() -> bool:
+            with gate._lock_path.open("a") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return True
+            return False
+
+        real_sync_core = GitGate._sync_from_upstream
+        waits: list[bool] = []
+
+        def watched_sync_core(self: GitGate, *args: object, **kwargs: object) -> object:
+            waits.append(second_sync_would_wait())
+            return real_sync_core(self, *args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(GitGate, "_sync_from_upstream", watched_sync_core)
+
+        assert gate.sync()["success"] is True
+        assert waits == [True]
+        assert second_sync_would_wait() is False
 
 
 class TestHiddenNamespace:
