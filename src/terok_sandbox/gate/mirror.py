@@ -525,8 +525,12 @@ class GitGate:
         # refresh (there is no upstream state to track).  Every sync still
         # asserts the protection, so a gate created without it gains it.
         if not self._upstream_url:
-            _ensure_gate_protection(gate_dir)
-            return _empty_sync_result(str(gate_dir), created=created)
+            error = None
+            try:
+                _ensure_gate_protection(gate_dir)
+            except subprocess.CalledProcessError as exc:
+                error = f"gate protection failed: {_describe_git_failure(exc)}"
+            return _empty_sync_result(str(gate_dir), created=created, error=error)
 
         migrated, errors, notes, applied, pending, gate_only = self._sync_from_upstream(
             self._upstream_url, env, branches, freshly_created=created
@@ -1789,14 +1793,19 @@ def _ensure_gate_config(gate_dir: Path | str) -> bool:
     ``True`` means the destructive mirror configuration
     was actually present — the caller reports that one-time migration and
     classifies the sync accordingly (no snapshot memory exists yet).
+
+    A migration write that fails raises: a fetch with the mirror
+    configuration still in place would overwrite and prune agent
+    branches.
     """
     had_mirror = _git(gate_dir, "config", "--get", "remote.origin.mirror").stdout.strip() == "true"
     refspecs = _git(gate_dir, "config", "--get-all", "remote.origin.fetch").stdout.split()
     migrating = had_mirror or _FETCH_REFSPEC not in refspecs
 
     if migrating:
-        _git(gate_dir, "config", "--unset-all", "remote.origin.mirror")
-        _git(gate_dir, "config", "--replace-all", "remote.origin.fetch", _FETCH_REFSPEC)
+        if had_mirror:
+            _git(gate_dir, "config", "--unset-all", "remote.origin.mirror", check=True)
+        _git(gate_dir, "config", "--replace-all", "remote.origin.fetch", _FETCH_REFSPEC, check=True)
     _ensure_gate_protection(gate_dir)
     return migrating
 
@@ -1807,11 +1816,15 @@ def _ensure_gate_protection(gate_dir: Path | str) -> None:
     Idempotently establishes the hidden ``refs/terok`` namespace
     (containers must not see or forge the snapshot/attic/backups) and
     always-on reflogs as the last-resort recovery trail.
+
+    Only a missing setting is written, and a write that git refuses
+    raises: a gate must not count as protected when it is not.
     """
     hidden = _git(gate_dir, "config", "--get-all", "transfer.hideRefs").stdout.split()
     if _TEROK_NAMESPACE not in hidden:
-        _git(gate_dir, "config", "--add", "transfer.hideRefs", _TEROK_NAMESPACE)
-    _git(gate_dir, "config", "core.logAllRefUpdates", "always")
+        _git(gate_dir, "config", "--add", "transfer.hideRefs", _TEROK_NAMESPACE, check=True)
+    if _git(gate_dir, "config", "--get", "core.logAllRefUpdates").stdout.strip() != "always":
+        _git(gate_dir, "config", "core.logAllRefUpdates", "always", check=True)
 
 
 def _normalise_fresh_gate(gate_dir: Path | str) -> None:
@@ -1855,15 +1868,15 @@ def _restore_error(branch: str, message: str) -> RestoreBackupResult:
     )
 
 
-def _empty_sync_result(path: str, *, created: bool) -> GateSyncResult:
-    """The all-quiet sync result a remoteless gate reports."""
+def _empty_sync_result(path: str, *, created: bool, error: str | None = None) -> GateSyncResult:
+    """The sync result a remoteless gate reports: nothing fetched, at most one *error*."""
     return {
         "path": path,
         "upstream_url": None,
         "created": created,
         "migrated": False,
-        "success": True,
-        "errors": [],
+        "success": error is None,
+        "errors": [error] if error else [],
         "notes": [],
         "applied": [],
         "pending": [],

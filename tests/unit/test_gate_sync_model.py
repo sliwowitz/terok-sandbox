@@ -701,6 +701,18 @@ class TestMigration:
         assert result["migrated"] is False and result["pending"] == []
         assert result["gate_only_branches"] == ["feature"]
 
+    def test_failed_migration_stops_the_sync_before_the_fetch(self, tmp_path: Path) -> None:
+        """A fetch with the mirror configuration left in place would prune the branch."""
+        upstream, gate_dir = self._mirror_gate(tmp_path)
+        _git(upstream, "branch", "-D", "feature")
+        (gate_dir / "config.lock").touch()  # git refuses every config write
+        gate = GitGate(scope="proj", gate_path=gate_dir, upstream_url=str(upstream))
+
+        result = gate.sync()
+
+        assert result["success"] is False
+        assert "feature" in _heads(gate_dir)
+
     def test_fresh_gate_seeds_snapshot_and_strips_foreign_refs(self, tmp_path: Path) -> None:
         upstream = _make_upstream(tmp_path)
         sha = _git(upstream, "rev-parse", "master")
@@ -738,6 +750,22 @@ class TestRemotelessGate:
         GitGate(scope="proj", gate_path=gate_dir).sync()
 
         self._assert_protected(gate_dir)
+
+    def test_refused_protection_write_fails_the_sync(self, tmp_path: Path) -> None:
+        gate_dir = tmp_path / "gate" / "proj.git"
+        subprocess.run(["git", "init", "--bare", str(gate_dir)], check=True, capture_output=True)
+        (gate_dir / "config.lock").touch()  # git refuses every config write
+
+        result = GitGate(scope="proj", gate_path=gate_dir).sync()
+
+        assert result["success"] is False
+        assert "gate protection failed" in result["errors"][0]
+
+    def test_protected_gate_needs_no_config_write(self, tmp_path: Path) -> None:
+        gate_dir = _make_remoteless_gate(tmp_path)
+        (gate_dir / "config.lock").touch()
+
+        assert GitGate(scope="proj", gate_path=gate_dir).sync()["success"] is True
 
     def test_agent_rewrite_stays_recoverable_and_private_refs_stay_hidden(
         self, tmp_path: Path
