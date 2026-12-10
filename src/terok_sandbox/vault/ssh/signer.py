@@ -25,8 +25,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import struct
+import sys
 from collections.abc import Awaitable, Callable
+from contextlib import ExitStack, suppress
 from pathlib import Path
 from typing import Any
 
@@ -132,13 +135,10 @@ class _DBKeyCache:
     def get(self, scope: str) -> list[_ResolvedKey]:
         """Resolve assigned keys, using the optional fallback only for an empty scope.
 
-        Always reads fresh from the DB. Select records before decoding so a
-        malformed assigned key cannot accidentally enable broader fallback keys.
+        Select records from one fresh DB snapshot before decoding so concurrent
+        reassignment or a malformed key cannot enable broader fallback keys.
         """
-        records = self._token_db.load_ssh_keys_for_scope(scope)
-        if not records and self._fallback_scope is not None and scope != self._fallback_scope:
-            scope = self._fallback_scope
-            records = self._token_db.load_ssh_keys_for_scope(scope)
+        records = self._token_db.load_ssh_keys_for_scope(scope, fallback_scope=self._fallback_scope)
         resolved: list[_ResolvedKey] = []
         for record in records:
             try:
@@ -384,7 +384,8 @@ async def _handle_local_connection(
     finally:
         writer.close()
         try:
-            await writer.wait_closed()
+            # Service shutdown cancels sessions before waiting on this shared close future.
+            await asyncio.shield(writer.wait_closed())
         except Exception:  # noqa: BLE001  # nosec B110 - best-effort writer drain in finally
             pass
 
@@ -471,36 +472,50 @@ async def _bind_hardened_unix(
     on_connect: Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None] | None],
     *,
     mode: int | None = None,
+    owner: ExitStack | None = None,
 ) -> asyncio.Server:
-    """Bind a Unix-domain socket with SELinux labelling and optional 0600 hardening."""
+    """Bind an owner-only socket; an explicit owner claims only unoccupied paths."""
     import socket as _socket
 
     from terok_sandbox._util._net import harden_socket, prepare_socket_path
     from terok_sandbox._util._selinux import socket_selinux_context
 
     path = Path(path_str)
-    prepare_socket_path(path)
+    if owner is None:
+        prepare_socket_path(path)
+    else:
+        # bind() itself arbitrates competing host services, even before listen().
+        path.parent.mkdir(parents=True, exist_ok=True)
     # Bind+listen synchronously inside the SELinux context — the
     # socket-creation-context is process-scoped, so awaiting inside the
     # context manager could leak ``terok_socket_t`` onto sockets created
     # by unrelated coroutines running during the await.
     sock = None
-    bound = False
+    identity = None
     try:
         with socket_selinux_context():
             sock = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
             sock.bind(str(path))
-            bound = True
+            identity = path.lstat()
             harden_socket(path)
             if mode is not None:
-                import os as _os
-
-                _os.chmod(path, mode)
+                os.chmod(path, mode)
             sock.listen(128)
-        return await asyncio.start_unix_server(on_connect, sock=sock)
+        server = await asyncio.start_unix_server(on_connect, sock=sock)
+        # From 3.13 asyncio removes its own socket by inode on server.close().
+        if owner is not None and sys.version_info < (3, 13):
+            owner.callback(_unlink_owned_socket, path, identity)
+        return server
     except BaseException:
         if sock is not None:
             sock.close()
-        if bound:
-            path.unlink(missing_ok=True)
+        if identity is not None:
+            _unlink_owned_socket(path, identity)
         raise
+
+
+def _unlink_owned_socket(path: Path, identity: os.stat_result) -> None:
+    """Unlink only this bind's node, never a later occupant of its pathname."""
+    with suppress(FileNotFoundError):
+        if os.path.samestat(path.lstat(), identity):
+            path.unlink()

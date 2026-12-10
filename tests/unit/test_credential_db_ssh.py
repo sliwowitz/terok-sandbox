@@ -415,6 +415,28 @@ class TestLoadRecords:
         assert r.comment == "hello"
         assert r.fingerprint == "fp-raw"
 
+    def test_fallback_is_exclusive_and_preserves_default_order(self, db: CredentialDB) -> None:
+        """Only an unassigned primary selects the fallback, retaining its default key first."""
+        first = _store_key(db, "fp-fallback-first")
+        default = _store_key(db, "fp-fallback-default")
+        db.assign_ssh_key("root", first)
+        db.assign_ssh_key("root", default)
+        db.set_default_ssh_key("root", default)
+
+        assert db.load_ssh_keys_for_scope("target") == []
+        for scope in ("target", "root"):
+            assert [r.id for r in db.load_ssh_keys_for_scope(scope, fallback_scope="root")] == [
+                default,
+                first,
+            ]
+
+        primary = _store_key(db, "fp-primary")
+        db.assign_ssh_key("target", primary)
+        assert [r.id for r in db.load_ssh_keys_for_scope("target", fallback_scope="root")] == [
+            primary
+        ]
+        assert db.load_ssh_keys_for_scope("absent", fallback_scope="also-absent") == []
+
 
 class TestSetSshKeyComment:
     """Verify set_ssh_key_comment edits the stored comment in place."""

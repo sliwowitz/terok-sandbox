@@ -17,7 +17,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import ANY, Mock, call, patch
 
 import pytest
 
@@ -31,6 +31,15 @@ from terok_sandbox.supervisor.install import (
 )
 
 _VAULT_CGROUP = "0::/terok.slice/terok-vault.slice/example.service\n"
+_VAULT_QUERY = [
+    "systemctl",
+    "--user",
+    "list-units",
+    "--all",
+    "--no-legend",
+    "--plain",
+    "terok-vault.slice",
+]
 
 
 @pytest.fixture
@@ -64,6 +73,15 @@ def _add_process(proc: Path, pid: int, argv: list[str]) -> None:
     pid_dir.mkdir()
     cmdline = b"\x00".join(a.encode() for a in argv) + b"\x00" if argv else b""
     (pid_dir / "cmdline").write_bytes(cmdline)
+
+
+@pytest.fixture
+def vault_manager(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    """Model a reachable user manager with no loaded vault slice, never the real manager."""
+    monkeypatch.setattr("terok_sandbox.supervisor.install.find_host_tool", lambda _: "systemctl")
+    run = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
+    monkeypatch.setattr("terok_sandbox.supervisor.install.subprocess.run", run)
+    return run
 
 
 def test_install_lays_down_full_artefact_set(install_env: dict[str, Path]) -> None:
@@ -152,47 +170,122 @@ def test_kill_all_supervisors_empty_when_no_pids_dir(install_env: dict[str, Path
 
 
 @pytest.mark.parametrize("group", ["unrelated.slice", "terok-vault.slice-lookalike"])
-def test_host_vault_stop_ignores_other_cgroups(install_env: dict[str, Path], group: str) -> None:
-    """An unrelated cgroup does not require a user manager or trigger service stops."""
+def test_host_vault_stop_ignores_other_cgroups(
+    install_env: dict[str, Path], vault_manager: Mock, group: str
+) -> None:
+    """An unrelated cgroup does not bypass the absent-unit query or trigger a stop."""
     process = install_env["proc"] / "123"
     process.mkdir()
     (process / "cgroup").write_text(f"0::/{group}/example.service\n")
-    with patch("terok_sandbox.supervisor.install.subprocess.run") as run:
-        assert stop_host_vault_services() == []
-    run.assert_not_called()
+    assert stop_host_vault_services() == []
+    assert vault_manager.call_count == 1
+    assert vault_manager.call_args.args[0] == _VAULT_QUERY
 
 
 def test_host_vault_stop_needs_no_manager_without_consumers(install_env: dict[str, Path]) -> None:
-    """No cgroup entries means no host vault service, even without systemd installed."""
-    with patch("terok_sandbox.supervisor.install.find_host_tool") as discover:
+    """An optional manager that is not installed needs no stop without live members."""
+    with patch("terok_sandbox.supervisor.install.find_host_tool", return_value=None):
         assert stop_host_vault_services() == []
-    discover.assert_not_called()
+
+
+def test_host_vault_stop_ignores_unloaded_slice(
+    install_env: dict[str, Path], vault_manager: Mock
+) -> None:
+    """Listing loaded units does not load or stop an unused optional slice."""
+    assert stop_host_vault_services() == []
+    vault_manager.assert_called_once_with(
+        _VAULT_QUERY, capture_output=True, text=True, timeout=2, check=False, env=ANY
+    )
+    assert vault_manager.call_args.kwargs["env"]["LC_ALL"] == "C"
+
+
+@pytest.mark.parametrize("returncode", [0, 1])
+def test_host_vault_stop_cancels_pending_restart_without_processes(
+    install_env: dict[str, Path], vault_manager: Mock, returncode: int
+) -> None:
+    """An empty slice stays loaded while its service waits in RestartSec=."""
+    vault_manager.side_effect = [
+        subprocess.CompletedProcess([], 0, "terok-vault.slice loaded active active Vault\n", ""),
+        subprocess.CompletedProcess([], returncode, "", "cannot stop"),
+    ]
+    assert stop_host_vault_services() == [
+        ("terok-vault.slice", "cannot stop" if returncode else None)
+    ]
+    assert vault_manager.call_args_list == [
+        call(_VAULT_QUERY, capture_output=True, text=True, timeout=2, check=False, env=ANY),
+        call(
+            ["systemctl", "--user", "stop", "terok-vault.slice"],
+            capture_output=True,
+            text=True,
+            timeout=12,
+            check=False,
+        ),
+    ]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        "Failed to connect to bus: No such file or directory",
+        "Failed to connect to user scope bus via local transport: Connection refused",
+        "Failed to connect to bus: $DBUS_SESSION_BUS_ADDRESS and $XDG_RUNTIME_DIR not defined",
+    ],
+)
+def test_host_vault_stop_ignores_absent_manager_without_processes(
+    install_env: dict[str, Path], vault_manager: Mock, error: str
+) -> None:
+    """No session bus or user manager is normal on a host without these optional services."""
+    vault_manager.return_value = subprocess.CompletedProcess([], 1, "", error)
+    assert stop_host_vault_services() == []
+    assert vault_manager.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        "Failed to connect to bus: Permission denied",
+        "Failed to get properties: No such file or directory",
+        "",
+    ],
+)
+def test_host_vault_stop_reports_lookup_errors_without_processes(
+    install_env: dict[str, Path], vault_manager: Mock, error: str
+) -> None:
+    """A denied or broken query is not evidence that no services need stopping."""
+    vault_manager.return_value = subprocess.CompletedProcess([], 1, "", error)
+    assert stop_host_vault_services() == [("terok-vault.slice", error or "slice lookup failed")]
+    assert vault_manager.call_count == 1
 
 
 @pytest.mark.parametrize("error", [FileNotFoundError("process exited"), PermissionError("hidden")])
 def test_host_vault_stop_ignores_unreadable_process_cgroup(
-    install_env: dict[str, Path], error: OSError
+    install_env: dict[str, Path], vault_manager: Mock, error: OSError
 ) -> None:
     """Processes can exit or become unreadable between discovery and the cgroup read."""
     process = install_env["proc"] / "123"
     process.mkdir()
     (process / "cgroup").write_text(_VAULT_CGROUP)
-    with (
-        patch.object(Path, "read_text", side_effect=error),
-        patch("terok_sandbox.supervisor.install.subprocess.run") as run,
-    ):
+    with patch.object(Path, "read_text", side_effect=error):
         assert stop_host_vault_services() == []
-    run.assert_not_called()
+    assert vault_manager.call_args.args[0] == _VAULT_QUERY
 
 
 @pytest.mark.parametrize("returncode", [0, 1])
+@pytest.mark.parametrize(
+    "cgroup",
+    [
+        _VAULT_CGROUP,
+        "0::/terok.slice/terok-vault.slice/app:worker.service\n",
+        "2:cpu,cpuacct:/terok.slice/terok-vault.slice/app:worker.service\n",
+    ],
+)
 def test_host_vault_stop_uses_explicit_unit_stop(
-    install_env: dict[str, Path], returncode: int
+    install_env: dict[str, Path], returncode: int, cgroup: str
 ) -> None:
     """Stop the slice, not its PIDs, and preserve failures for the panic report."""
     process = install_env["proc"] / "123"
     process.mkdir()
-    (process / "cgroup").write_text(_VAULT_CGROUP)
+    (process / "cgroup").write_text(cgroup)
     binary = str(install_env["state"] / "systemctl")
     with (
         patch("terok_sandbox.supervisor.install.find_host_tool", return_value=binary),
@@ -229,13 +322,15 @@ def test_host_vault_stop_reports_missing_systemctl(install_env: dict[str, Path])
         (OSError("cannot execute"), "cannot execute"),
     ],
 )
+@pytest.mark.parametrize("has_processes", [False, True])
 def test_host_vault_stop_reports_manager_errors(
-    install_env: dict[str, Path], error: Exception, message: str
+    install_env: dict[str, Path], error: Exception, message: str, has_processes: bool
 ) -> None:
     """An unavailable or unresponsive manager reports failure rather than a false stop."""
-    process = install_env["proc"] / "123"
-    process.mkdir()
-    (process / "cgroup").write_text(_VAULT_CGROUP)
+    if has_processes:
+        process = install_env["proc"] / "123"
+        process.mkdir()
+        (process / "cgroup").write_text(_VAULT_CGROUP)
     with (
         patch("terok_sandbox.supervisor.install.find_host_tool", return_value="systemctl"),
         patch(
@@ -246,17 +341,31 @@ def test_host_vault_stop_reports_manager_errors(
         assert message in stop_host_vault_services()[0][1]
 
 
-def test_host_vault_stop_ignores_other_users(install_env: dict[str, Path]) -> None:
+def test_host_vault_stop_ignores_other_users(
+    install_env: dict[str, Path], vault_manager: Mock
+) -> None:
     """Another user's identically named slice is not evidence of our own services."""
     process = install_env["proc"] / "123"
     process.mkdir()
     (process / "cgroup").write_text(_VAULT_CGROUP)
-    with (
-        patch("terok_sandbox.supervisor.install.os.getuid", return_value=process.stat().st_uid + 1),
-        patch("terok_sandbox.supervisor.install.subprocess.run") as run,
+    with patch(
+        "terok_sandbox.supervisor.install.os.getuid", return_value=process.stat().st_uid + 1
     ):
         assert stop_host_vault_services() == []
-    run.assert_not_called()
+    assert vault_manager.call_args.args[0] == _VAULT_QUERY
+
+
+def test_host_vault_stop_reports_absent_manager_with_live_members(
+    install_env: dict[str, Path], vault_manager: Mock
+) -> None:
+    """A lost manager cannot be silently ignored when vault consumers still exist."""
+    process = install_env["proc"] / "123"
+    process.mkdir()
+    (process / "cgroup").write_text(_VAULT_CGROUP)
+    error = "Failed to connect to bus: No such file or directory"
+    vault_manager.return_value = subprocess.CompletedProcess([], 1, "", error)
+    assert stop_host_vault_services() == [("terok-vault.slice", error)]
+    assert vault_manager.call_args.args[0] == ["systemctl", "--user", "stop", "terok-vault.slice"]
 
 
 def test_host_vault_stop_is_public_and_independent(install_env: dict[str, Path]) -> None:

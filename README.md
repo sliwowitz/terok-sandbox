@@ -159,7 +159,10 @@ all socket binds), `RuntimeDirectory=` with `RuntimeDirectoryMode=0700`, and
 `Slice=terok-vault.slice` so emergency shutdown can discover host secret holders.
 Use the normal vault unlock workflow before starting the unit; the signer never
 prompts for a passphrase. SIGTERM/SIGINT close active clients, remove sockets and
-release the DB. Stop the service before changing the vault passphrase.
+release the DB. The host signer never takes over an existing socket, even one
+that is not listening yet. Outside a systemd-managed runtime directory, remove
+a stale socket after confirming its owner has stopped. Stop the service before
+changing the vault passphrase.
 
 Key assignment changes apply to the next agent request without restart. Listener
 changes require restarting the single service. Already-authenticated remote SSH

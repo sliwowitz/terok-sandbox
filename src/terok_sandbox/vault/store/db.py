@@ -626,23 +626,18 @@ class CredentialDB:
         ).fetchall()
         return [SSHKeyRow(*r) for r in rows]
 
-    def load_ssh_keys_for_scope(self, scope: str) -> list[SSHKeyRecord]:
+    def load_ssh_keys_for_scope(
+        self, scope: str, *, fallback_scope: str | None = None
+    ) -> list[SSHKeyRecord]:
         """Return full records (with raw bytes) for every key assigned to *scope*.
 
+        Use *fallback_scope* only when *scope* has no assignments, selecting
+        the scope and records from one DB snapshot.
         Same deterministic ordering as
         [`list_ssh_keys_for_scope`][terok_sandbox.vault.store.db.CredentialDB.list_ssh_keys_for_scope]
         — default first, then assignment time and key ID.
         """
-        rows = self._conn.execute(
-            "SELECT k.id, k.key_type, k.private_der, k.public_blob,"
-            " k.comment, k.fingerprint"
-            " FROM ssh_keys k"
-            " JOIN ssh_key_assignments a ON a.key_id = k.id"
-            " WHERE a.scope = ?"
-            " ORDER BY a.is_default DESC, a.assigned_at, k.id",
-            (scope,),
-        ).fetchall()
-        return [SSHKeyRecord(*r) for r in rows]
+        return _load_ssh_key_records(self._conn, scope, fallback_scope=fallback_scope)
 
     def list_scopes_with_ssh_keys(self) -> list[str]:
         """Return every scope that currently has at least one assigned key."""
@@ -786,6 +781,23 @@ class CredentialDB:
             self._conn.close()
         except Exception:  # noqa: BLE001  # nosec B110 - best-effort __del__ close on GC
             pass
+
+
+def _load_ssh_key_records(
+    conn: Any, scope: str, *, fallback_scope: str | None = None
+) -> list[SSHKeyRecord]:
+    """Select one assigned key set atomically, before decoding any private keys."""
+    rows = conn.execute(
+        "SELECT k.id, k.key_type, k.private_der, k.public_blob,"
+        " k.comment, k.fingerprint"
+        " FROM ssh_keys k"
+        " JOIN ssh_key_assignments a ON a.key_id = k.id"
+        " WHERE a.scope = CASE WHEN EXISTS"
+        " (SELECT 1 FROM ssh_key_assignments WHERE scope = ?) THEN ? ELSE ? END"
+        " ORDER BY a.is_default DESC, a.assigned_at, k.id",
+        (scope, scope, fallback_scope),
+    ).fetchall()
+    return [SSHKeyRecord(*row) for row in rows]
 
 
 # ── Configured-open entry point ─────────────────────────────────────────────

@@ -15,13 +15,17 @@ import os
 import signal
 import socket
 from collections.abc import Mapping, Sequence
+from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
 
-from ..._util._net import probe_unix_socket, validate_unix_socket_path
+from ..._util._net import validate_unix_socket_path
 from ..daemon.token_broker import _TokenDB
 from ..store.db import _require_user_scope
 from .signer import _bind_hardened_unix, _DBKeyCache, _handle_local_connection
+
+_CLIENT_CLOSE_GRACE_S = 1.0
+"""How long buffered replies may drain before shutdown aborts their transports."""
 
 
 def parse_listeners(values: Sequence[str], fallback_scope: str | None) -> dict[Path, str]:
@@ -59,7 +63,8 @@ async def serve_ssh(
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, stop.set)
     db: _TokenDB | None = None
-    servers: dict[Path, asyncio.Server] = {}
+    paths = ExitStack()
+    servers: list[asyncio.Server] = []
     clients: dict[asyncio.Task[None], asyncio.StreamWriter] = {}
     stopping = False
     try:
@@ -71,34 +76,46 @@ async def serve_ssh(
         ) -> None:
             """Track accepted sessions so shutdown also terminates active clients."""
             if stopping:
-                writer.close()
+                writer.transport.abort()
                 return
             task = asyncio.create_task(_handle_local_connection(reader, writer, scope, keys))
             clients[task] = writer
             task.add_done_callback(clients.pop)
 
         for path, scope in listeners.items():
-            if path.exists() and probe_unix_socket(path):
-                raise ValueError(f"SSH-agent socket is already listening: {path}")
-            servers[path] = await _bind_hardened_unix(str(path), partial(connected, scope))
+            servers.append(
+                await _bind_hardened_unix(str(path), partial(connected, scope), owner=paths)
+            )
         _notify_ready()
         await stop.wait()
     finally:
         stopping = True
-        for server in servers.values():
+        paths.close()
+        for server in servers:
             server.close()
-        sessions = tuple(clients)
-        for task in sessions:
-            clients[task].close()
-            task.cancel()
-        await asyncio.gather(*sessions, return_exceptions=True)
-        for path, server in servers.items():
+        await _close_clients(dict(clients))
+        for server in servers:
             await server.wait_closed()
-            path.unlink(missing_ok=True)
         if db is not None:
             db.close()
         for sig in (signal.SIGTERM, signal.SIGINT):
             loop.remove_signal_handler(sig)
+
+
+async def _close_clients(clients: Mapping[asyncio.Task[None], asyncio.StreamWriter]) -> None:
+    """Drain accepted clients briefly, then discard stalled replies so the vault can close."""
+    for task, writer in clients.items():
+        writer.close()
+        task.cancel()
+    closed = asyncio.gather(
+        *clients, *(writer.wait_closed() for writer in clients.values()), return_exceptions=True
+    )
+    try:
+        await asyncio.wait_for(asyncio.shield(closed), timeout=_CLIENT_CLOSE_GRACE_S)
+    except TimeoutError:
+        for writer in clients.values():
+            writer.transport.abort()
+        await closed
 
 
 def _notify_ready() -> None:

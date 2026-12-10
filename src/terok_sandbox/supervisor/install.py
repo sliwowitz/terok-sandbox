@@ -54,7 +54,13 @@ _HOST_TOOLS_NAME = "_host_tools.py"
 
 #: Standalone vault consumers opt into this user slice for emergency shutdown.
 _VAULT_SLICE = "terok-vault.slice"
+_VAULT_LOOKUP_TIMEOUT_S = 2
 _VAULT_STOP_TIMEOUT_S = 12
+_ABSENT_USER_MANAGER_ERRORS = (
+    "No such file or directory",
+    "Connection refused",
+    "$DBUS_SESSION_BUS_ADDRESS and $XDG_RUNTIME_DIR not defined",
+)
 
 
 def _descriptor_name(stage: str) -> str:
@@ -227,27 +233,47 @@ def kill_all_supervisors() -> list[tuple[str, str | None]]:
 def stop_host_vault_services() -> list[tuple[str, str | None]]:
     """Stop the opt-in vault slice, suppressing restarts and stopping dependent gateways.
 
-    A populated same-user cgroup is the evidence that these optional services
-    exist. Hosts without a user manager or standalone consumers need no action.
-    Unlike killing their processes, an explicit unit stop suppresses automatic
-    restarts and propagates through consumers' ``Requires=`` dependencies.
+    Discover the slice in the user manager even when its consumers have no PIDs
+    during ``RestartSec=``. Hosts without a manager or loaded slice need no action.
+    Live same-user members bypass discovery and always demand a stop. Unlike
+    killing processes, an explicit stop suppresses automatic restarts and propagates
+    through consumers' ``Requires=`` dependencies.
     """
-    for path in _proc.PROC_DIR.glob("[0-9]*/cgroup"):
-        try:
-            if path.parent.stat().st_uid != os.getuid():
-                continue
-            groups = path.read_text().splitlines()
-        except OSError:
-            continue
-        if any(_VAULT_SLICE in group.rsplit(":", 1)[-1].split("/") for group in groups):
-            break
-    else:
-        return []
-
+    has_processes = _vault_slice_has_processes()
     binary = find_host_tool("systemctl")
     if binary is None:
-        return [(_VAULT_SLICE, "systemctl unavailable; host vault services remain active")]
+        return (
+            [(_VAULT_SLICE, "systemctl unavailable; host vault services remain active")]
+            if has_processes
+            else []
+        )
     try:
+        if not has_processes:
+            result = subprocess.run(  # nosec B603 - trusted systemctl path and fixed arguments
+                [
+                    binary,
+                    "--user",
+                    "list-units",
+                    "--all",
+                    "--no-legend",
+                    "--plain",
+                    _VAULT_SLICE,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=_VAULT_LOOKUP_TIMEOUT_S,
+                check=False,
+                env={**os.environ, "LC_ALL": "C"},
+            )
+            if result.returncode:
+                lookup_error = result.stderr.strip()
+                if lookup_error.startswith("Failed to connect to ") and any(
+                    reason in lookup_error for reason in _ABSENT_USER_MANAGER_ERRORS
+                ):
+                    return []
+                return [(_VAULT_SLICE, lookup_error or "slice lookup failed")]
+            if not result.stdout.strip():
+                return []
         result = subprocess.run(  # nosec B603 - trusted systemctl path and fixed arguments
             [binary, "--user", "stop", _VAULT_SLICE],
             capture_output=True,
@@ -259,6 +285,20 @@ def stop_host_vault_services() -> list[tuple[str, str | None]]:
         return [(_VAULT_SLICE, str(exc))]
     error = None if result.returncode == 0 else result.stderr.strip() or "slice stop failed"
     return [(_VAULT_SLICE, error)]
+
+
+def _vault_slice_has_processes() -> bool:
+    """Find same-user slice members even when their unit names contain colons."""
+    for path in _proc.PROC_DIR.glob("[0-9]*/cgroup"):
+        try:
+            if path.parent.stat().st_uid != os.getuid():
+                continue
+            groups = path.read_text().splitlines()
+        except OSError:
+            continue
+        if any(_VAULT_SLICE in group.split(":", 2)[-1].split("/") for group in groups):
+            return True
+    return False
 
 
 def _kill_all_service_children() -> list[tuple[str, str | None]]:

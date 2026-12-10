@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import signal
 import socket
 import struct
@@ -16,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from terok_sandbox.commands.ssh import _handle_ssh_serve
+from terok_sandbox.vault.daemon.token_broker import _TokenDB
 from terok_sandbox.vault.ssh import service
 from terok_sandbox.vault.ssh.keypair import generate_keypair
 from terok_sandbox.vault.ssh.signer import (
@@ -130,13 +132,44 @@ async def test_live_fallback_is_exclusive_and_stops_active_clients(tmp_path, mon
         await root_writer.wait_closed()
 
 
+def test_fallback_reads_one_committed_assignment_snapshot(tmp_path, monkeypatch):
+    """A concurrent reassignment cannot mix old target absence with new fallback keys."""
+    db_path = tmp_path / "vault.db"
+    with (
+        closing(CredentialDB(db_path, passphrase=_PASSPHRASE)) as writer,
+        closing(_TokenDB(str(db_path), passphrase=_PASSPHRASE)) as reader,
+    ):
+        _, original_blob = _seed(writer, _ROOT)
+        target_id, target_blob = _seed(writer, _OTHER)
+        added_id, _ = _seed(writer, _OTHER)
+        connection = reader._conn
+        changed = False
+
+        def execute(query, parameters):
+            """Commit after SQLite starts reading, before the caller consumes its rows."""
+            nonlocal changed
+            cursor = connection.execute(query, parameters)
+            if not changed:
+                changed = True
+                with writer.transaction():
+                    writer.assign_ssh_key(_TARGET, target_id)
+                    writer.assign_ssh_key(_ROOT, added_id)
+            return cursor
+
+        monkeypatch.setattr(reader, "_conn", MagicMock(wraps=connection, execute=execute))
+        cache = _DBKeyCache(reader, fallback_scope=_ROOT)
+        assert [blob for _, blob, _ in cache.get(_TARGET)] == [original_blob]
+        assert changed
+        assert [blob for _, blob, _ in cache.get(_TARGET)] == [target_blob]
+
+
 def test_corrupt_primary_records_do_not_enable_fallback():
     """A broken assigned key is an error, not an absent target scope."""
     db = MagicMock()
     db.load_ssh_keys_for_scope.return_value = [MagicMock(id=1)]
     with patch("terok_sandbox.vault.ssh.signer._decode_record", side_effect=ValueError("bad key")):
         assert _DBKeyCache(db, fallback_scope=_ROOT).get(_TARGET) == []
-    db.load_ssh_keys_for_scope.assert_called_once_with(_TARGET)
+    db.load_ssh_keys_for_scope.assert_called_once_with(_TARGET, fallback_scope=_ROOT)
 
 
 def test_db_failure_does_not_enable_fallback():
@@ -145,7 +178,7 @@ def test_db_failure_does_not_enable_fallback():
     db.load_ssh_keys_for_scope.side_effect = RuntimeError("DB unavailable")
     with pytest.raises(RuntimeError, match="DB unavailable"):
         _DBKeyCache(db, fallback_scope=_ROOT).get(_TARGET)
-    db.load_ssh_keys_for_scope.assert_called_once_with(_TARGET)
+    db.load_ssh_keys_for_scope.assert_called_once_with(_TARGET, fallback_scope=_ROOT)
 
 
 @pytest.mark.asyncio
@@ -157,10 +190,11 @@ async def test_failed_second_bind_cleans_first_socket_and_closes_db(tmp_path, mo
     monkeypatch.setattr(service, "_TokenDB", lambda *args, **kwargs: db)
     ready = MagicMock()
     monkeypatch.setattr(service, "_notify_ready", ready)
-    with pytest.raises(RuntimeError, match="non-socket"):
+    with pytest.raises(OSError) as exc:
         await service.serve_ssh(
             {first: _ROOT, blocked: _TARGET}, db_path="unused", passphrase="test"
         )
+    assert exc.value.errno == errno.EADDRINUSE
     assert not first.exists()
     assert blocked.read_text() == "not a socket"
     ready.assert_not_called()
@@ -197,10 +231,10 @@ async def test_shutdown_closes_accepted_client_before_handler_is_scheduled(tmp_p
         loop, "add_signal_handler", lambda sig, action: handlers.update({sig: action})
     )
     monkeypatch.setattr(loop, "remove_signal_handler", MagicMock())
-    writer = MagicMock()
+    writer = MagicMock(wait_closed=AsyncMock())
     server = MagicMock(wait_closed=AsyncMock())
 
-    async def bind(path, connected):
+    async def bind(path, connected, *, owner):
         connected(MagicMock(), writer)
         return server
 
@@ -208,6 +242,8 @@ async def test_shutdown_closes_accepted_client_before_handler_is_scheduled(tmp_p
     monkeypatch.setattr(service, "_notify_ready", lambda: handlers[signal.SIGTERM]())
     await service.serve_ssh({tmp_path / "agent.sock": _ROOT}, db_path="unused", passphrase="test")
     writer.close.assert_called_once()
+    writer.wait_closed.assert_awaited_once()
+    writer.transport.abort.assert_not_called()
     server.close.assert_called_once()
     server.wait_closed.assert_awaited_once()
 
@@ -226,14 +262,99 @@ async def test_shutdown_refuses_accept_callbacks_delivered_after_close(tmp_path,
     handle = AsyncMock()
     monkeypatch.setattr(service, "_handle_local_connection", handle)
 
-    async def bind(path, connected):
+    async def bind(path, connected, *, owner):
         return MagicMock(close=lambda: connected(MagicMock(), writer), wait_closed=AsyncMock())
 
     monkeypatch.setattr(service, "_bind_hardened_unix", bind)
     monkeypatch.setattr(service, "_notify_ready", lambda: handlers[signal.SIGTERM]())
     await service.serve_ssh({tmp_path / "agent.sock": _ROOT}, db_path="unused", passphrase="test")
-    writer.close.assert_called_once()
+    writer.transport.abort.assert_called_once()
     handle.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("start_handler", [False, True])
+async def test_stalled_client_cannot_prevent_vault_shutdown(tmp_path, monkeypatch, start_handler):
+    """Buffered replies cannot pin the DB, even when the session never starts."""
+    db = MagicMock()
+    monkeypatch.setattr(service, "_TokenDB", lambda *args, **kwargs: db)
+    monkeypatch.setattr(service, "_CLIENT_CLOSE_GRACE_S", 0.01)
+    loop = asyncio.get_running_loop()
+    handlers = {}
+    monkeypatch.setattr(
+        loop, "add_signal_handler", lambda sig, action: handlers.update({sig: action})
+    )
+    remove = MagicMock()
+    monkeypatch.setattr(loop, "remove_signal_handler", remove)
+    closed = asyncio.Event()
+    writer = MagicMock(wait_closed=AsyncMock(side_effect=closed.wait))
+    writer.transport.abort.side_effect = closed.set
+
+    async def stalled_handler(*args):
+        handlers[signal.SIGTERM]()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    monkeypatch.setattr(service, "_handle_local_connection", stalled_handler)
+    real_bind = service._bind_hardened_unix
+
+    async def bind(path, connected, *, owner):
+        server = await real_bind(path, connected, owner=owner)
+        connected(MagicMock(), writer)
+        return server
+
+    monkeypatch.setattr(service, "_bind_hardened_unix", bind)
+    monkeypatch.setattr(
+        service,
+        "_notify_ready",
+        MagicMock() if start_handler else lambda: handlers[signal.SIGTERM](),
+    )
+    path = tmp_path / "agent.sock"
+    task = asyncio.create_task(
+        service.serve_ssh({path: _ROOT}, db_path="unused", passphrase="test")
+    )
+    try:
+        await asyncio.wait_for(asyncio.shield(task), _TIMEOUT)
+    finally:
+        closed.set()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    writer.transport.abort.assert_called_once()
+    assert not path.exists()
+    db.close.assert_called_once()
+    assert remove.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_shutdown_preserves_shared_transport_close_future(monkeypatch):
+    """Cancelling an already-closing session must not masquerade as a drained transport."""
+    monkeypatch.setattr(service, "_CLIENT_CLOSE_GRACE_S", 0.01)
+    monkeypatch.setattr("terok_sandbox.vault.ssh.signer._serve_agent_session", AsyncMock())
+    closed = asyncio.get_running_loop().create_future()
+    closing = asyncio.Event()
+
+    async def wait_closed():
+        closing.set()
+        await closed
+
+    writer = MagicMock(wait_closed=AsyncMock(side_effect=wait_closed))
+    writer.transport.abort.side_effect = lambda: closed.set_result(None)
+    task = asyncio.create_task(
+        service._handle_local_connection(MagicMock(), writer, _ROOT, MagicMock())
+    )
+    try:
+        await asyncio.wait_for(closing.wait(), _TIMEOUT)
+        await asyncio.wait_for(service._close_clients({task: writer}), _TIMEOUT)
+        writer.transport.abort.assert_called_once()
+        assert not closed.cancelled()
+    finally:
+        if not closed.done():
+            closed.set_result(None)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -280,13 +401,46 @@ async def test_existing_signer_socket_is_not_replaced(tmp_path, monkeypatch):
     inode = path.stat().st_ino
     monkeypatch.setattr(service, "_TokenDB", MagicMock())
     try:
-        with pytest.raises(ValueError, match="already listening"):
+        with pytest.raises(OSError) as exc:
             await service.serve_ssh({path: _ROOT}, db_path="unused", passphrase="test")
+        assert exc.value.errno == errno.EADDRINUSE
         assert path.stat().st_ino == inode
         assert first.is_serving()
     finally:
         first.close()
         await first.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_already_bound_socket_is_not_stolen_before_listen(tmp_path, monkeypatch):
+    """The kernel arbitrates the bind even while another owner is still starting."""
+    path = tmp_path / "agent.sock"
+    monkeypatch.setattr(service, "_TokenDB", MagicMock())
+    with socket.socket(socket.AF_UNIX) as first:
+        first.bind(str(path))
+        inode = path.stat().st_ino
+        with pytest.raises(OSError) as exc:
+            await service.serve_ssh({path: _ROOT}, db_path="unused", passphrase="test")
+        assert exc.value.errno == errno.EADDRINUSE
+        assert path.stat().st_ino == inode
+
+
+@pytest.mark.asyncio
+async def test_replaced_socket_survives_original_signer_shutdown(tmp_path, monkeypatch):
+    """Stopping the original owner cannot unlink a socket now owned by another."""
+    path = tmp_path / "agent.sock"
+    monkeypatch.setattr(service, "_TokenDB", MagicMock())
+    with socket.socket(socket.AF_UNIX) as replacement:
+
+        def replace_and_stop():
+            path.rename(tmp_path / "original.sock")
+            replacement.bind(str(path))
+            raise OSError("stop after replacement")
+
+        monkeypatch.setattr(service, "_notify_ready", replace_and_stop)
+        with pytest.raises(OSError, match="stop after replacement"):
+            await service.serve_ssh({path: _ROOT}, db_path="unused", passphrase="test")
+        assert path.is_socket()
 
 
 @pytest.mark.asyncio
