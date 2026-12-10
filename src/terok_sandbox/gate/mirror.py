@@ -2107,22 +2107,32 @@ def _init_remoteless_gate(gate_dir: Path, default_branch: str | None = None) -> 
     for the host to fetch.  ``HEAD`` starts on *default_branch* when one
     is given, so a clone of the gate checks out the branch the project
     works on; without one, git's own default applies.
+
+    ``git init`` creates the repo beside *gate_dir*, and the repo moves
+    into place once the init succeeded.  A failed init (an invalid branch
+    name, say) leaves nothing that the next sync would take for an
+    existing gate.
     """
     initial_branch = [f"--initial-branch={default_branch}"] if default_branch else []
-    gate_dir.mkdir(parents=True, exist_ok=True)
+    gate_dir.parent.mkdir(parents=True, exist_ok=True)
+    staging = gate_dir.with_name(f".{gate_dir.name}.init")
+    shutil.rmtree(staging, ignore_errors=True)  # left behind by an init that died
     try:
         subprocess.run(  # nosec B603 B607 - argv built from fixed verbs + repo-relative paths - binary PATH lookup is the cross-distro contract
-            ["git", "init", "--bare", *initial_branch, str(gate_dir)],
+            ["git", "init", "--bare", *initial_branch, str(staging)],
             executable=require_host_tool("git"),
             check=True,
             capture_output=True,
             text=True,
             timeout=30,
         )
+        staging.rename(gate_dir)
     except FileNotFoundError:
         raise SystemExit("git not found on host; please install git")
     except subprocess.CalledProcessError as e:
         raise SystemExit(f"git init --bare failed: {e.stderr or e}")
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)  # a failed init's leftovers
 
 
 def _get_upstream_head(upstream_url: str, branch: str, env: dict) -> dict | None:

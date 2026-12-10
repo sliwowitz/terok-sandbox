@@ -14,6 +14,7 @@ may delete or overwrite it without the operator saying so.
 from __future__ import annotations
 
 import fcntl
+import stat
 import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -1029,6 +1030,28 @@ class TestRemotelessGate:
 
     def test_head_starts_on_the_configured_default_branch(self, tmp_path: Path) -> None:
         gate_dir = tmp_path / "gate" / "proj.git"
+
+        GitGate(scope="proj", gate_path=gate_dir, default_branch="trunk").sync()
+
+        assert _git(gate_dir, "symbolic-ref", "HEAD") == "refs/heads/trunk"
+
+    def test_gate_directory_gets_the_usual_permissions(self, tmp_path: Path) -> None:
+        gate_dir = tmp_path / "gate" / "proj.git"
+        usual = tmp_path / "usual"
+        usual.mkdir()
+
+        GitGate(scope="proj", gate_path=gate_dir).sync()
+
+        assert stat.S_IMODE(gate_dir.stat().st_mode) == stat.S_IMODE(usual.stat().st_mode)
+
+    def test_failed_init_leaves_nothing_behind(self, tmp_path: Path) -> None:
+        """A corrected default branch then initialises the gate."""
+        gate_dir = tmp_path / "gate" / "proj.git"
+
+        with pytest.raises(SystemExit):
+            GitGate(scope="proj", gate_path=gate_dir, default_branch="bad..name").sync()
+
+        assert [entry for entry in gate_dir.parent.iterdir() if entry.is_dir()] == []
 
         GitGate(scope="proj", gate_path=gate_dir, default_branch="trunk").sync()
 
