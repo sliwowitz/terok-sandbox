@@ -468,7 +468,9 @@ class ShieldManager:
         gets past that tier.  A target that is an address in a private range,
         or resolves to one, raises shield's ``PrivateRangeRefusal`` the same
         way: the allow would open nothing, and a project allow or an override
-        opens it.  Both refusals are ``RuntimeError`` subclasses, so a caller
+        opens it.  One case is no refusal: when the operator's own runtime
+        deny holds such a target, the allow lifts that deny and grants
+        nothing.  Both refusals are ``RuntimeError`` subclasses, so a caller
         that also handles the kill-switch refusal below catches them first.
         A ``*.`` target on a DNS tier that resolves names once raises shield's
         ``ShieldNeedsSetup``, also unchanged.
@@ -476,7 +478,9 @@ class ShieldManager:
         The returned ``AllowResult`` says how the grant landed: ``live`` with
         the addresses the running ruleset admits now — empty means nothing was
         allowed, and a caller must report it so — or not live, recorded in the
-        task's runtime overlay for its next start to apply.
+        task's runtime overlay for its next start to apply.  A result that
+        says ``lifted`` is the lift of a deny: it granted nothing, and
+        ``live`` says whether the lift reached the running ruleset.
 
         Kill-switch: refuses with [`RuntimeError`][RuntimeError], like
         [`bypass`][terok_sandbox.integrations.shield.ShieldManager.bypass] —
