@@ -10,6 +10,19 @@ import socket
 import stat
 from pathlib import Path
 
+AF_UNIX_PATH_MAX_BYTES = 107
+"""Linux pathname sockets reserve one byte of their 108-byte address for NUL."""
+
+
+def validate_unix_socket_path(path: Path) -> None:
+    """Reject nonabsolute or oversized Unix socket addresses before binding."""
+    if not path.is_absolute():
+        raise ValueError(f"Unix socket path must be absolute: {path}")
+    if len(os.fsencode(path)) > AF_UNIX_PATH_MAX_BYTES:
+        raise ValueError(
+            f"Unix socket path too long (maximum {AF_UNIX_PATH_MAX_BYTES} bytes): {path}"
+        )
+
 
 def probe_unix_socket(path: Path, *, timeout: float = 2.0) -> bool:
     """Return ``True`` if the Unix socket at *path* accepts connections."""

@@ -254,20 +254,13 @@ class _TokenDB:
             "provider": provider,
         }
 
-    def load_ssh_keys_for_scope(self, scope: str) -> list[SSHKeyRecord]:
-        """Return full SSH key records (including raw bytes) assigned to *scope*."""
-        from ..store.db import SSHKeyRecord
+    def load_ssh_keys_for_scope(
+        self, scope: str, *, fallback_scope: str | None = None
+    ) -> list[SSHKeyRecord]:
+        """Read the primary or fallback scope's raw key records from one DB snapshot."""
+        from ..store.db import _load_ssh_key_records
 
-        rows = self._conn.execute(
-            "SELECT k.id, k.key_type, k.private_der, k.public_blob,"
-            " k.comment, k.fingerprint"
-            " FROM ssh_keys k"
-            " JOIN ssh_key_assignments a ON a.key_id = k.id"
-            " WHERE a.scope = ?"
-            " ORDER BY a.is_default DESC, a.assigned_at, k.id",
-            (scope,),
-        ).fetchall()
-        return [SSHKeyRecord(*r) for r in rows]
+        return _load_ssh_key_records(self._conn, scope, fallback_scope=fallback_scope)
 
     def list_refreshable(self) -> list[tuple[str, str, dict]]:
         """Return ``(credential_set, provider, data)`` for OAuth creds with a refresh token."""

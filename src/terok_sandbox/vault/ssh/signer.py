@@ -25,8 +25,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import struct
+import sys
 from collections.abc import Awaitable, Callable
+from contextlib import ExitStack, suppress
 from pathlib import Path
 from typing import Any
 
@@ -125,16 +128,19 @@ class _DBKeyCache:
     thin resolver wrapper over ``_TokenDB`` with no cache to invalidate.
     """
 
-    def __init__(self, token_db: Any) -> None:
+    def __init__(self, token_db: Any, *, fallback_scope: str | None = None) -> None:
         self._token_db = token_db
+        self._fallback_scope = fallback_scope
 
     def get(self, scope: str) -> list[_ResolvedKey]:
-        """Return the scope's resolved keys, or ``[]`` if none are assigned.
+        """Resolve assigned keys, using the optional fallback only for an empty scope.
 
-        Always reads fresh from the DB — see the class docstring for why.
+        Select records from one fresh DB snapshot before decoding so concurrent
+        reassignment or a malformed key cannot enable broader fallback keys.
         """
+        records = self._token_db.load_ssh_keys_for_scope(scope, fallback_scope=self._fallback_scope)
         resolved: list[_ResolvedKey] = []
-        for record in self._token_db.load_ssh_keys_for_scope(scope):
+        for record in records:
             try:
                 resolved.append(_decode_record(record))
             except ValueError as exc:
@@ -378,7 +384,8 @@ async def _handle_local_connection(
     finally:
         writer.close()
         try:
-            await writer.wait_closed()
+            # Service shutdown cancels sessions before waiting on this shared close future.
+            await asyncio.shield(writer.wait_closed())
         except Exception:  # noqa: BLE001  # nosec B110 - best-effort writer drain in finally
             pass
 
@@ -462,30 +469,53 @@ async def start_ssh_signer_local(
 
 async def _bind_hardened_unix(
     path_str: str,
-    on_connect: Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]],
+    on_connect: Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None] | None],
     *,
     mode: int | None = None,
+    owner: ExitStack | None = None,
 ) -> asyncio.Server:
-    """Bind a Unix-domain socket with SELinux labelling and optional 0600 hardening."""
+    """Bind an owner-only socket; an explicit owner claims only unoccupied paths."""
     import socket as _socket
 
     from terok_sandbox._util._net import harden_socket, prepare_socket_path
     from terok_sandbox._util._selinux import socket_selinux_context
 
     path = Path(path_str)
-    prepare_socket_path(path)
+    if owner is None:
+        prepare_socket_path(path)
+    else:
+        # bind() itself arbitrates competing host services, even before listen().
+        path.parent.mkdir(parents=True, exist_ok=True)
     # Bind+listen synchronously inside the SELinux context — the
     # socket-creation-context is process-scoped, so awaiting inside the
     # context manager could leak ``terok_socket_t`` onto sockets created
     # by unrelated coroutines running during the await.
-    with socket_selinux_context():
-        sock = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
-        sock.bind(str(path))
-        sock.listen(128)
-    server = await asyncio.start_unix_server(on_connect, sock=sock)
-    harden_socket(path)
-    if mode is not None:
-        import os as _os
+    sock = None
+    identity = None
+    try:
+        with socket_selinux_context():
+            sock = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+            sock.bind(str(path))
+            identity = path.lstat()
+            harden_socket(path)
+            if mode is not None:
+                os.chmod(path, mode)
+            sock.listen(128)
+        server = await asyncio.start_unix_server(on_connect, sock=sock)
+        # From 3.13 asyncio removes its own socket by inode on server.close().
+        if owner is not None and sys.version_info < (3, 13):
+            owner.callback(_unlink_owned_socket, path, identity)
+        return server
+    except BaseException:
+        if sock is not None:
+            sock.close()
+        if identity is not None:
+            _unlink_owned_socket(path, identity)
+        raise
 
-        _os.chmod(path, mode)
-    return server
+
+def _unlink_owned_socket(path: Path, identity: os.stat_result) -> None:
+    """Unlink only this bind's node, never a later occupant of its pathname."""
+    with suppress(FileNotFoundError):
+        if os.path.samestat(path.lstat(), identity):
+            path.unlink()

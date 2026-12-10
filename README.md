@@ -124,6 +124,51 @@ selects another assigned key to offer first through the SSH agent socket.
 first, or just the key selected by `--key-id`. `ssh add --force` replaces
 the scope's existing keys with a fresh default.
 
+### Host applications sharing the vault
+
+Editable scopes beginning with `@` belong to external applications; `%` remains
+reserved for sandbox infrastructure. Dots can name subscopes of either a project
+or an application, but do not imply inheritance. Link existing keys without
+copying their private material:
+
+```bash
+terok-sandbox ssh link @application --key-id 1
+terok-sandbox ssh link @application.target --key-id 2
+```
+
+One foreground signer can serve several ordinary SSH-agent sockets:
+
+```bash
+terok-sandbox ssh serve \
+  --listen "@application=$XDG_RUNTIME_DIR/application/default.sock" \
+  --listen "@application.target=$XDG_RUNTIME_DIR/application/target.sock" \
+  --fallback-scope @application
+```
+
+Every socket is owner-only (`0600`); the application must run as the same host
+user. No phantom token or handshake bridge is needed. The signer shares one
+vault connection and never sends private keys to clients. A target with assigned
+keys uses only those keys; otherwise it uses the optional fallback scope. A
+broken key, unavailable vault, or authentication failure never triggers fallback.
+Removing the last target assignment restores the fallback. Without either set
+of keys, no signing is available.
+
+Run the foreground command under one application-owned systemd **user** unit,
+not one unit per socket. Use `Type=notify` (readiness follows vault unlock and
+all socket binds), `RuntimeDirectory=` with `RuntimeDirectoryMode=0700`, and
+`Slice=terok-vault.slice` so emergency shutdown can discover host secret holders.
+Use the normal vault unlock workflow before starting the unit; the signer never
+prompts for a passphrase. SIGTERM/SIGINT close active clients, remove sockets and
+release the DB. The host signer never takes over an existing socket, even one
+that is not listening yet. Outside a systemd-managed runtime directory, remove
+a stale socket after confirming its owner has stopped. Stop the service before
+changing the vault passphrase.
+
+Key assignment changes apply to the next agent request without restart. Listener
+changes require restarting the single service. Already-authenticated remote SSH
+connections are unaffected by key removal; close them in the consuming
+application when immediate access revocation is intended.
+
 ## Requirements
 
 - Linux with **Podman** (rootless, ≥ 5.6 recommended)

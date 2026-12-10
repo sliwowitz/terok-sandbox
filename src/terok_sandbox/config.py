@@ -899,10 +899,13 @@ class SandboxConfig:
         same policy, but the socket path is public API and may be called
         without a preceding DB write.
         """
+        from ._util._net import validate_unix_socket_path
         from .vault.store.db import _require_safe_scope
 
         _require_safe_scope(scope)
-        return self.runtime_dir / f"ssh-agent-local-{scope}.sock"
+        path = self.runtime_dir / f"ssh-agent-local-{scope}.sock"
+        validate_unix_socket_path(path)
+        return path
 
 
 def _validate_container_name(container_name: str) -> None:

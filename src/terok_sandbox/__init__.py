@@ -113,6 +113,8 @@ _LAZY: dict[str, str] = {
     "SupervisorLiveness": "diagnostics:SupervisorLiveness",
     "supervisor_liveness": "diagnostics:supervisor_liveness",
     "respawn_supervisor": "diagnostics:respawn_supervisor",
+    # Standalone vault consumers
+    "stop_host_vault_services": "supervisor.install:stop_host_vault_services",
     # Post-start supervision check
     "ServiceEndpoint": "supervision:ServiceEndpoint",
     "SupervisionStatus": "supervision:SupervisionStatus",
@@ -446,6 +448,7 @@ if TYPE_CHECKING:
         verify_supervision,
         warn_unsupervised,
     )
+    from .supervisor.install import stop_host_vault_services
     from .vault.daemon import CODEX_SHARED_OAUTH_MARKER, PHANTOM_CREDENTIALS_MARKER
     from .vault.ssh.keypair import ensure_infra_keypair, public_line_of
     from .vault.ssh.manager import SSHInitResult, SSHManager
@@ -637,6 +640,7 @@ __all__ = [
     "SupervisorLiveness",
     "supervisor_liveness",
     "respawn_supervisor",
+    "stop_host_vault_services",
     # Post-start supervision check
     "ServiceEndpoint",
     "SupervisionStatus",

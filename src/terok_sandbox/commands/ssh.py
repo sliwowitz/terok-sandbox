@@ -419,6 +419,37 @@ def _handle_ssh_default(
         db.close()
 
 
+def _handle_ssh_serve(
+    *, listen: list[str], fallback_scope: str | None = None, cfg: SandboxConfig | None = None
+) -> None:
+    """Run one foreground host signer for explicitly scoped Unix sockets."""
+    import asyncio
+
+    from terok_util import configure, harden_self
+
+    from ..vault.ssh.service import parse_listeners, serve_ssh
+    from ..vault.store.encryption import NoPassphraseError, WrongPassphraseError
+
+    try:
+        listeners = parse_listeners(listen, fallback_scope)
+        configure(identifier="terok-ssh-signer", stderr=True)
+        harden_self()
+        cfg = _resolve_cfg(cfg)
+        passphrase = cfg.resolve_passphrase(prompt_on_tty=False)
+        if passphrase is None:
+            raise ValueError("Vault is locked; unlock it before starting the SSH signer")
+        asyncio.run(
+            serve_ssh(
+                listeners,
+                db_path=str(cfg.db_path),
+                passphrase=passphrase,
+                fallback_scope=fallback_scope,
+            )
+        )
+    except (ValueError, OSError, NoPassphraseError, WrongPassphraseError) as exc:
+        raise SystemExit(str(exc)) from exc
+
+
 def _handle_ssh_link(
     *,
     key_id: int,
@@ -594,8 +625,25 @@ def _handle_ssh_remove(
 SSH_COMMANDS: tuple[CommandDef, ...] = (
     CommandDef(
         name="ssh",
-        help="SSH keypair management",
+        help="SSH keypair management and host signing",
         children=(
+            CommandDef(
+                name="serve",
+                help="Serve scoped host SSH-agent sockets from one vault connection",
+                handler=LazyHandler("terok_sandbox.commands.ssh:_handle_ssh_serve"),
+                args=(
+                    ArgDef(
+                        name="--listen",
+                        help="SCOPE=SOCKET: credential scope and absolute socket path (repeatable)",
+                        action="append",
+                        required=True,
+                    ),
+                    ArgDef(
+                        name="--fallback-scope",
+                        help="Use this scope only when a listener's scope has no assigned keys",
+                    ),
+                ),
+            ),
             CommandDef(
                 name="list",
                 help="List SSH keys stored in the vault",
