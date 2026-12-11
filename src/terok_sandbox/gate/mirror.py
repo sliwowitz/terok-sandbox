@@ -56,7 +56,8 @@ The gate keeps these ref namespaces, and the split is what makes sync safe:
   backup trail.  Expired per the retention policy by
   [`prune_backups`][terok_sandbox.gate.mirror.GitGate.prune_backups];
   behind the named backups, ``logAllRefUpdates=always`` keeps the reflog
-  as the unnamed last resort (``gc.reflogExpire``, 90 days by default).
+  as the unnamed last resort (``gc.reflogExpire``, 90 days by default) —
+  for branches that still exist: a deleted branch takes its reflog along.
 - ``refs/terok/attic/<branch>`` — the last upstream tip a branch had
   before upstream stopped holding the gate head (deleted or rewritten
   upstream, or work pushed to the gate).  The snapshot forgets that tip
@@ -378,8 +379,10 @@ class GitGate:
         backups_enabled:
             When ``True`` (default), every destructive branch change applied
             via [`apply_pending_ops`][terok_sandbox.gate.mirror.GitGate.apply_pending_ops]
-            first saves the old tip under ``refs/terok/backup/``.  Opt out
-            per project when the reflog alone is protection enough.
+            saves the old tip under ``refs/terok/backup/`` in the same ref
+            transaction.  Opt out per project when the reflog alone is
+            protection enough: it keeps the old tips of a force-updated
+            branch, but a deleted branch takes its reflog along.
         backup_retention_days:
             Backups older than this are expired by
             [`prune_backups`][terok_sandbox.gate.mirror.GitGate.prune_backups]
@@ -2051,7 +2054,8 @@ def _ensure_gate_protection(gate_dir: Path | str) -> None:
 
     Idempotently establishes the hidden ``refs/terok`` namespace
     (containers must not see or forge the snapshot/attic/backups) and
-    always-on reflogs as the last-resort recovery trail.
+    always-on reflogs as the last-resort recovery trail of the branches
+    that still exist.
 
     Only a missing setting is written, and a write that git refuses
     raises: a gate must not count as protected when it is not.
