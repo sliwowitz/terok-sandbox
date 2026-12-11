@@ -281,6 +281,7 @@ _ATTIC_PREFIX = "refs/terok/attic/"
 _INCOMING_PREFIX = "refs/terok/incoming/"
 _HEADS_PREFIX = "refs/heads/"
 _FETCH_REFSPEC = f"+{_HEADS_PREFIX}*:{_SNAPSHOT_PREFIX}*"
+_MIRROR_REFSPEC = "+refs/*:refs/*"  # what ``git clone --mirror`` configures
 _INCOMING_REFSPEC = f"+{_HEADS_PREFIX}*:{_INCOMING_PREFIX}*"
 #: Gate config key naming the upstream that the snapshot holds in full.
 _SNAPSHOT_ORIGIN_KEY = "terok.snapshotOrigin"
@@ -1971,12 +1972,16 @@ def _ensure_gate_config(gate_dir: Path | str) -> bool:
     """Normalise the gate's git config; return whether this was a migration.
 
     Idempotently establishes the config facts the ref model rests on: the
-    snapshot fetch refspec (replacing the mirror-clone ``+refs/*:refs/*``
-    that force-overwrote and pruned agent branches) and the protection of
+    snapshot fetch refspec, replacing whatever fetch configuration the
+    origin had, and the protection of
     [`_ensure_gate_protection`][terok_sandbox.gate.mirror._ensure_gate_protection].
-    ``True`` means the destructive mirror configuration
+    ``True`` means the destructive mirror configuration (``mirror = true``,
+    ``+refs/*:refs/*``, which force-overwrote and pruned agent branches)
     was actually present — the caller reports that one-time migration and
-    classifies the sync accordingly (no snapshot memory exists yet).
+    classifies the sync accordingly (no snapshot memory exists yet).  Every
+    gate made before the snapshot model was such a mirror clone.  Any other
+    fetch configuration — an origin added by hand, say — is replaced
+    without being taken for one.
 
     A migration write that fails raises: a fetch with the mirror
     configuration still in place would overwrite and prune agent
@@ -1984,14 +1989,13 @@ def _ensure_gate_config(gate_dir: Path | str) -> bool:
     """
     had_mirror = _git(gate_dir, "config", "--get", "remote.origin.mirror").stdout.strip() == "true"
     refspecs = _git(gate_dir, "config", "--get-all", "remote.origin.fetch").stdout.split()
-    migrating = had_mirror or _FETCH_REFSPEC not in refspecs
 
-    if migrating:
+    if had_mirror or _FETCH_REFSPEC not in refspecs:
         if had_mirror:
             _git(gate_dir, "config", "--unset-all", "remote.origin.mirror", check=True)
         _git(gate_dir, "config", "--replace-all", "remote.origin.fetch", _FETCH_REFSPEC, check=True)
     _ensure_gate_protection(gate_dir)
-    return migrating
+    return had_mirror or _MIRROR_REFSPEC in refspecs
 
 
 def _ensure_gate_protection(gate_dir: Path | str) -> None:
