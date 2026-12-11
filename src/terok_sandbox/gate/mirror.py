@@ -35,8 +35,9 @@ The gate keeps these ref namespaces, and the split is what makes sync safe:
   after the operator confirmed it.  Agent work pushed to the gate but not
   yet upstream therefore survives any number of syncs, and a branch that
   the gate holds ahead of upstream proposes nothing at all — only an
-  upstream rewrite, or both sides moving, puts a branch up for a
-  confirmed force-update.
+  upstream rewrite, or a gate tip that no longer holds upstream's (both
+  sides moved, or the gate branch was force-pushed), puts a branch up for
+  a confirmed force-update.
 - ``refs/terok/upstream/*`` — a private snapshot of upstream's heads.  It
   is the "what did upstream have last time" memory that classifies each
   branch: a gate head equal to its snapshot entry has no gate-local work
@@ -142,8 +143,9 @@ as pending ops."""
 PendingReason = Literal["upstream_rewrite", "diverged", "upstream_delete", "unknown_provenance"]
 """Why a destructive op is proposed.  ``upstream_rewrite`` marks a branch
 whose upstream tip no longer holds the tip the gate was last in sync with:
-a force-push rewrote or rewound it.  ``diverged`` marks a branch that both
-sides moved: upstream went ahead while the gate gained commits of its own.
+a force-push rewrote or rewound it.  ``diverged`` marks a branch whose gate
+tip no longer holds upstream's tip although upstream did not rewrite it:
+both sides gained commits, or the gate branch itself was force-pushed.
 ``unknown_provenance`` marks branches found during migration from a
 pre-snapshot mirror gate — upstream doesn't have them *now*, but whether it
 ever did is unknowable, so they are surfaced once and otherwise left alone."""
@@ -889,7 +891,9 @@ class GitGate:
         the normal state of a gate — so it proposes nothing, however many
         syncs run.  It goes pending only when upstream rewrote the branch:
         upstream's tip no longer holds *old_sha*, the tip the gate was last
-        in sync with.
+        in sync with.  A gate tip that does not hold upstream's tip either,
+        when upstream did not rewrite, is ``diverged``: both sides gained
+        commits, or the gate branch was force-pushed.
         """
         if gate_sha is None:
             if upstream_sha is None:

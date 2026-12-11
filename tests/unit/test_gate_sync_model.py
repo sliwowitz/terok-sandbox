@@ -527,6 +527,25 @@ class TestGateAheadOfUpstream:
         assert op["lossless"] is False and op["gate_only_commits"] == 1
         assert gate.pending_ops() == result["pending"]
 
+    def test_force_pushed_gate_branch_is_labelled_diverged(self, tmp_path: Path) -> None:
+        """Upstream did not move, yet the gate tip no longer holds upstream's tip."""
+        upstream = _make_upstream(tmp_path)
+        _commit(upstream, "file.txt", "v2\n")
+        gate = _make_gate(tmp_path, upstream)
+        gate.sync()
+        work = tmp_path / "force-pusher"
+        subprocess.run(
+            ["git", "clone", "-q", str(gate._gate_path), str(work)], check=True, capture_output=True
+        )
+        _git(work, "reset", "-q", "--hard", "HEAD~1")
+        rewritten = _commit(work, "agent.txt", "rewritten\n")
+        _git(work, "push", "-q", "--force", "origin", "HEAD:refs/heads/master")
+
+        (op,) = gate.sync()["pending"]
+
+        assert op["reason"] == "diverged" and op["gate_sha"] == rewritten
+        assert op["lossless"] is False and op["gate_only_commits"] == 1
+
     def test_upstream_rewind_is_proposed_losslessly(self, tmp_path: Path) -> None:
         """Upstream dropping commits is a rewrite, even though the gate is now ahead."""
         upstream = _make_upstream(tmp_path)
