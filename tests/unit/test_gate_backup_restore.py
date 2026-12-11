@@ -146,7 +146,8 @@ class TestRestoreBackup:
 
         result = gate.restore_backup(entry["ref"])
 
-        assert result["error"] is not None and result["error"].startswith("restore refused — ")
+        assert result["error"] is not None
+        assert result["error"].startswith("restore refused — ")
         assert gate.branch_heads()["feat/x"] == new
         assert gate.list_backups() == [entry]
 

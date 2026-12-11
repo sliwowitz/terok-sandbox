@@ -494,7 +494,8 @@ class TestGateAheadOfUpstream:
 
         result = gate.sync()
 
-        assert result["success"] is True and result["pending"] == []
+        assert result["success"] is True
+        assert result["pending"] == []
         assert _heads(gate._gate_path)["master"] == pushed
         assert gate.pending_ops() == []
 
@@ -510,7 +511,8 @@ class TestGateAheadOfUpstream:
         result = gate.sync()
 
         assert _git(upstream, "rev-parse", "master") == published
-        assert result["pending"] == [] and gate.pending_ops() == []
+        assert result["pending"] == []
+        assert gate.pending_ops() == []
         assert _heads(gate._gate_path)["master"] == pushed
 
     def test_both_sides_moving_is_labelled_diverged(self, tmp_path: Path) -> None:
@@ -523,8 +525,10 @@ class TestGateAheadOfUpstream:
         result = gate.sync()
 
         (op,) = result["pending"]
-        assert op["kind"] == "force_update" and op["reason"] == "diverged"
-        assert op["lossless"] is False and op["gate_only_commits"] == 1
+        assert op["kind"] == "force_update"
+        assert op["reason"] == "diverged"
+        assert op["lossless"] is False
+        assert op["gate_only_commits"] == 1
         assert gate.pending_ops() == result["pending"]
 
     def test_force_pushed_gate_branch_is_labelled_diverged(self, tmp_path: Path) -> None:
@@ -543,8 +547,10 @@ class TestGateAheadOfUpstream:
 
         (op,) = gate.sync()["pending"]
 
-        assert op["reason"] == "diverged" and op["gate_sha"] == rewritten
-        assert op["lossless"] is False and op["gate_only_commits"] == 1
+        assert op["reason"] == "diverged"
+        assert op["gate_sha"] == rewritten
+        assert op["lossless"] is False
+        assert op["gate_only_commits"] == 1
 
     def test_upstream_rewind_is_proposed_losslessly(self, tmp_path: Path) -> None:
         """Upstream dropping commits is a rewrite, even though the gate is now ahead."""
@@ -557,8 +563,10 @@ class TestGateAheadOfUpstream:
         result = gate.sync()
 
         (op,) = result["pending"]
-        assert op["kind"] == "force_update" and op["reason"] == "upstream_rewrite"
-        assert op["lossless"] is True and op["gate_only_commits"] == 0
+        assert op["kind"] == "force_update"
+        assert op["reason"] == "upstream_rewrite"
+        assert op["lossless"] is True
+        assert op["gate_only_commits"] == 0
         assert op["upstream_sha"] == _git(upstream, "rev-parse", "master")
         assert gate.pending_ops() == result["pending"]
 
@@ -573,7 +581,8 @@ class TestGateAheadOfUpstream:
         (op,) = gate.sync()["pending"]
 
         assert op["reason"] == "upstream_rewrite"
-        assert op["lossless"] is False and op["gate_only_commits"] == 1
+        assert op["lossless"] is False
+        assert op["gate_only_commits"] == 1
 
 
 class TestApplyPendingOps:
@@ -644,7 +653,8 @@ class TestApplyPendingOps:
         assert result["success"] is False
         assert result["errors"][0].startswith("feature: not applied — ")
         assert _heads(gate._gate_path)["feature"] == op["gate_sha"]
-        assert attic and _read_refs(gate._gate_path, _ATTIC_PREFIX) == attic
+        assert attic
+        assert _read_refs(gate._gate_path, _ATTIC_PREFIX) == attic
         assert gate.list_backups() == []
 
     def test_backups_can_be_opted_out(self, tmp_path: Path) -> None:
@@ -1051,8 +1061,10 @@ class TestMigration:
 
         result = gate.sync()
 
-        assert result["success"] is True and result["migrated"] is False
-        assert result["pending"] == [] and result["gate_only_branches"] == ["feat/x"]
+        assert result["success"] is True
+        assert result["migrated"] is False
+        assert result["pending"] == []
+        assert result["gate_only_branches"] == ["feat/x"]
         assert _git(gate_dir, "config", "--get-all", "remote.origin.fetch") == _FETCH_REFSPEC
 
     def test_mirror_refspec_beside_the_snapshot_refspec_migrates_once(self, tmp_path: Path) -> None:
@@ -1064,7 +1076,8 @@ class TestMigration:
 
         first, second = gate.sync(), gate.sync()
 
-        assert first["migrated"] is True and second["migrated"] is False
+        assert first["migrated"] is True
+        assert second["migrated"] is False
         assert _git(gate._gate_path, "config", "--get-all", "remote.origin.fetch") == _FETCH_REFSPEC
 
     def test_second_sync_treats_unknowns_as_gate_only(self, tmp_path: Path) -> None:
@@ -1730,7 +1743,8 @@ class TestOverlappingSyncs:
         monkeypatch.setattr(mirror, "_git", watched)
 
         assert run() is True
-        assert locked and all(locked)
+        assert locked
+        assert all(locked)
         assert _another_operation_would_wait(gate) is False
 
 
