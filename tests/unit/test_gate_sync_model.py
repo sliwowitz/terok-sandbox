@@ -332,9 +332,11 @@ class TestPendingDeletes:
         _git(upstream, "branch", "-D", "feature")
         real_move = mirror._move_snapshot
 
-        def push_then_move(gate_dir: Path | str, old: dict[str, str], new: dict[str, str]) -> None:
+        def push_then_move(
+            gate_dir: Path | str, old: dict[str, str], new: dict[str, str], resolved: dict[str, str]
+        ) -> None:
             _git(gate._gate_path, "update-ref", "refs/heads/feature", old_tip)  # an agent push
-            real_move(gate_dir, old, new)
+            real_move(gate_dir, old, new, resolved)
 
         monkeypatch.setattr(mirror, "_move_snapshot", push_then_move)
 
@@ -583,6 +585,68 @@ class TestGateAheadOfUpstream:
         assert op["reason"] == "upstream_rewrite"
         assert op["lossless"] is False
         assert op["gate_only_commits"] == 1
+
+    @pytest.mark.parametrize("interference", ["agent push", "interruption"])
+    def test_alignment_survives_what_follows_the_fast_forward(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interference: str
+    ) -> None:
+        """A sync that aligned the branch with upstream is the reference for later rewinds.
+
+        An agent push right after the fast-forward, or a sync that stops
+        right after it, must not leave the older attic entry in charge.
+        """
+        upstream = _make_upstream(tmp_path)
+        gate = _make_gate(tmp_path, upstream)
+        gate.sync()
+        published = _agent_push(tmp_path, gate._gate_path, "master")
+        gate.sync()  # the gate is ahead, so the attic remembers upstream's tip
+        _git(upstream, "pull", "-q", "--ff-only", str(gate._gate_path), "master")
+        _commit(upstream, "file.txt", "v2\n")
+        plan = gate._plan_and_apply_safe_ops
+
+        def plan_then_interfere(*args: object, **kwargs: object) -> object:
+            outcome = plan(*args, **kwargs)
+            if interference == "interruption":
+                raise RuntimeError("sync stopped")
+            _agent_push(tmp_path, gate._gate_path, "master")
+            return outcome
+
+        monkeypatch.setattr(gate, "_plan_and_apply_safe_ops", plan_then_interfere)
+        gate.sync()  # fast-forwards the gate to upstream's new tip
+        monkeypatch.undo()
+        if interference == "interruption":
+            _agent_push(tmp_path, gate._gate_path, "master")
+        _git(upstream, "reset", "-q", "--hard", published)
+
+        (op,) = gate.sync()["pending"]
+
+        assert op["reason"] == "upstream_rewrite"
+        assert gate.pending_ops() == [op]
+
+    def test_refused_attic_drop_keeps_the_snapshot_in_place(self, tmp_path: Path) -> None:
+        """The snapshot and the attic change together: a refused drop moves neither."""
+        upstream = _make_upstream(tmp_path)
+        gate = _make_gate(tmp_path, upstream)
+        gate.sync()
+        published = _agent_push(tmp_path, gate._gate_path, "master")
+        gate.sync()  # the gate is ahead, so the attic remembers upstream's tip
+        _git(upstream, "pull", "-q", "--ff-only", str(gate._gate_path), "master")
+        stale_lock = gate._gate_path / _ATTIC_PREFIX / "master.lock"
+        stale_lock.parent.mkdir(parents=True, exist_ok=True)
+        stale_lock.touch()
+
+        failed = gate.sync()
+
+        assert failed["success"] is False
+        assert _read_refs(gate._gate_path, _SNAPSHOT_PREFIX)["master"] != published
+        assert "master" in _read_refs(gate._gate_path, _ATTIC_PREFIX)
+
+        stale_lock.unlink()
+        retried = gate.sync()
+
+        assert retried["success"] is True
+        assert _read_refs(gate._gate_path, _SNAPSHOT_PREFIX)["master"] == published
+        assert "master" not in _read_refs(gate._gate_path, _ATTIC_PREFIX)
 
 
 class TestApplyPendingOps:

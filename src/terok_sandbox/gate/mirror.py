@@ -64,9 +64,10 @@ The gate keeps these ref namespaces, and the split is what makes sync safe:
   at its next move, but it is exactly what proves a pending op lossless,
   and what tells an upstream rewrite from work not yet published — so the
   attic keeps it until the branch is resolved (op applied, or gate and
-  upstream agree again).  First writer wins: across repeated upstream
-  rewrites the attic still names the last tip the gate was actually in
-  sync with.
+  upstream agree again — the snapshot move that records the agreement
+  drops the entry in the same ref transaction).  First writer wins: across
+  repeated upstream rewrites the attic still names the last tip the gate
+  was actually in sync with.
 
 The whole ``refs/terok`` namespace is hidden (``transfer.hideRefs``), so
 containers can neither see nor overwrite the snapshot, attic, or backups —
@@ -655,7 +656,11 @@ class GitGate:
         The fetch puts upstream's heads into ``refs/terok/incoming/``.  The
         snapshot moves to them only after the attic holds every tip that
         the move erases, so a failure at any step loses no tip that a
-        pending op needs.  The move empties the incoming namespace, and
+        pending op needs.  The same move drops the attic entries of the
+        branches whose sampled head upstream holds again, so neither a push
+        that follows the move nor a sync that stops after it leaves an
+        entry from before that agreement.  The move empties the incoming
+        namespace, and
         incoming refs that are left over make the next sync fetch in full.
         So does a snapshot that does not hold the configured upstream in
         full (``terok.snapshotOrigin`` names the upstream that it holds):
@@ -715,13 +720,13 @@ class GitGate:
                 if not errors:
                     if switching:
                         notes.append(_record_origin(gate_dir, origin, adopted=not recorded))
-                    _move_snapshot(gate_dir, old_snapshot, new_snapshot)
+                    resolved = self._resolved_attic(new_snapshot, heads)
+                    _move_snapshot(gate_dir, old_snapshot, new_snapshot, resolved)
                     if held != origin:
                         _git(gate_dir, "config", _SNAPSHOT_ORIGIN_KEY, origin, check=True)
                     applied, pending, gate_only = self._plan_and_apply_safe_ops(
                         old_snapshot, heads, branches, first_sync=migrated, notes=notes
                     )
-                    errors += self._forget_resolved()
         except subprocess.TimeoutExpired:
             errors.append("Sync timed out")
         except Exception as e:  # noqa: BLE001 - boundary: report; don't crash callers
@@ -1041,23 +1046,25 @@ class GitGate:
                 refused += _write_attic(gate_dir, f"{_ATTIC_PREFIX}{branch}", old_sha)
         return refused
 
-    def _forget_resolved(self) -> list[str]:
-        """Drop the attic entries of the branches that the snapshot resolves.
+    def _resolved_attic(
+        self, new_snapshot: dict[str, str], heads: dict[str, str]
+    ) -> dict[str, str]:
+        """Return the attic entries that moving the snapshot to *new_snapshot* resolves.
 
         A branch is resolved once gate and upstream agree again: upstream
-        holds the gate's tip, at its head or behind it.  This runs only
-        after the snapshot moved, so it never drops an entry that a
-        snapshot which stayed in place still needs.  Returns the drops
-        that git refused.
+        holds the gate's tip, at its head or behind it.  The answer judges
+        the gate by *heads*, the sample that the attic writes and the plan
+        read too, so one sync acts on one view of the gate.  The entries
+        leave in the move's own transaction: neither a push that follows
+        the move nor a sync that stops after it can leave an entry from
+        before the agreement, which would let a later upstream rewind pass
+        for gate work not yet published.
         """
-        gate_dir = self._gate_path
-        snapshot = _read_refs(gate_dir, _SNAPSHOT_PREFIX)
-        heads = _read_refs(gate_dir, _HEADS_PREFIX)
-        refused: list[str] = []
-        for branch in sorted(_read_refs(gate_dir, _ATTIC_PREFIX).keys() & heads.keys()):
-            if self._upstream_contains(heads[branch], snapshot.get(branch)):
-                refused += _write_attic(gate_dir, "-d", f"{_ATTIC_PREFIX}{branch}")
-        return refused
+        return {
+            branch: sha
+            for branch, sha in _read_refs(self._gate_path, _ATTIC_PREFIX).items()
+            if branch in heads and self._upstream_contains(heads[branch], new_snapshot.get(branch))
+        }
 
     def _upstream_contains(self, gate_sha: str, upstream_sha: str | None) -> bool:
         """Return whether upstream's tip is the gate's tip or a descendant of it."""
@@ -1937,21 +1944,27 @@ def _record_origin(gate_dir: Path | str, origin: str, *, adopted: bool) -> str:
     return "gate origin re-pointed to the configured upstream"
 
 
-def _move_snapshot(gate_dir: Path | str, old: dict[str, str], new: dict[str, str]) -> None:
-    """Turn the snapshot from *old* into *new*, and empty the incoming namespace.
+def _move_snapshot(
+    gate_dir: Path | str, old: dict[str, str], new: dict[str, str], resolved: dict[str, str]
+) -> None:
+    """Turn the snapshot from *old* into *new*, drop the *resolved* attic entries, empty incoming.
 
     Git cannot remove ``feature/x`` and create ``feature`` in one
     transaction, so the entries that leave go first, in a transaction of
-    their own.  The second transaction writes the rest and removes the
-    incoming refs: until it succeeded, they make the next sync fetch in
-    full.  Raises ``RuntimeError`` with git's complaint if git refuses
-    either transaction.
+    their own.  The second transaction writes the rest, drops the attic
+    entries that the move resolves, and removes the incoming refs: until
+    it succeeded, they make the next sync fetch in full.  Raises
+    ``RuntimeError`` with git's complaint if git refuses either
+    transaction.
     """
     leaving = [f"delete {_SNAPSHOT_PREFIX}{branch}" for branch in sorted(old.keys() - new.keys())]
     arriving = [
         f"update {_SNAPSHOT_PREFIX}{branch} {sha}"
         for branch, sha in sorted(new.items())
         if old.get(branch) != sha
+    ]
+    arriving += [
+        f"delete {_ATTIC_PREFIX}{branch} {sha}" for branch, sha in sorted(resolved.items())
     ]
     arriving += [
         f"delete {_INCOMING_PREFIX}{name}" for name in _read_refs(gate_dir, _INCOMING_PREFIX)
