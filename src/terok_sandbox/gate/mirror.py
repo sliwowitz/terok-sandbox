@@ -884,16 +884,9 @@ class GitGate:
         (not yet performed), a destructive
         [`PendingOp`][terok_sandbox.gate.mirror.PendingOp] proposal,
         ``"gate-only"`` for agent branches upstream never had, or ``None``
-        when there is nothing to do: the branch is up to date, or the gate
-        holds it ahead of upstream.
-
-        A gate head ahead of upstream is work that nobody published yet —
-        the normal state of a gate — so it proposes nothing, however many
-        syncs run.  It goes pending only when upstream rewrote the branch:
-        upstream's tip no longer holds *old_sha*, the tip the gate was last
-        in sync with.  A gate tip that does not hold upstream's tip either,
-        when upstream did not rewrite, is ``diverged``: both sides gained
-        commits, or the gate branch was force-pushed.
+        when there is nothing to do.  A branch both sides hold is
+        [`_classify_held_branch`][terok_sandbox.gate.mirror.GitGate._classify_held_branch]'s
+        to decide.
         """
         if gate_sha is None:
             if upstream_sha is None:
@@ -901,26 +894,7 @@ class GitGate:
             return {"branch": branch, "kind": "create", "old_sha": None, "new_sha": upstream_sha}
 
         if upstream_sha is not None:
-            if gate_sha == upstream_sha:
-                return None
-            if self._is_ancestor(gate_sha, upstream_sha):
-                return {
-                    "branch": branch,
-                    "kind": "fast_forward",
-                    "old_sha": gate_sha,
-                    "new_sha": upstream_sha,
-                }
-            rewritten = old_sha is not None and not self._upstream_contains(old_sha, upstream_sha)
-            if not rewritten and self._is_ancestor(upstream_sha, gate_sha):
-                return None
-            return self._pending(
-                branch,
-                "force_update",
-                "upstream_rewrite" if rewritten else "diverged",
-                gate_sha=gate_sha,
-                upstream_sha=upstream_sha,
-                old_sha=old_sha,
-            )
+            return self._classify_held_branch(branch, gate_sha, upstream_sha, old_sha)
 
         # Upstream doesn't have the branch.  With provenance (snapshot or
         # attic memory) that's an upstream deletion; without it, it is an
@@ -945,6 +919,41 @@ class GitGate:
                 old_sha=None,
             )
         return "gate-only"
+
+    def _classify_held_branch(
+        self, branch: str, gate_sha: str, upstream_sha: str, old_sha: str | None
+    ) -> AppliedOp | PendingOp | None:
+        """Decide the fate of a branch that both the gate and upstream hold.
+
+        A gate head behind upstream fast-forwards.  A gate head ahead of
+        upstream is work that nobody published yet — the normal state of
+        a gate — so it proposes nothing, however many syncs run.  It goes
+        pending only when upstream rewrote the branch: upstream's tip no
+        longer holds *old_sha*, the tip the gate was last in sync with.  A
+        gate tip that does not hold upstream's tip either, when upstream
+        did not rewrite, is ``diverged``: both sides gained commits, or
+        the gate branch was force-pushed.
+        """
+        if gate_sha == upstream_sha:
+            return None
+        if self._is_ancestor(gate_sha, upstream_sha):
+            return {
+                "branch": branch,
+                "kind": "fast_forward",
+                "old_sha": gate_sha,
+                "new_sha": upstream_sha,
+            }
+        rewritten = old_sha is not None and not self._upstream_contains(old_sha, upstream_sha)
+        if not rewritten and self._is_ancestor(upstream_sha, gate_sha):
+            return None
+        return self._pending(
+            branch,
+            "force_update",
+            "upstream_rewrite" if rewritten else "diverged",
+            gate_sha=gate_sha,
+            upstream_sha=upstream_sha,
+            old_sha=old_sha,
+        )
 
     def _pending(
         self,
