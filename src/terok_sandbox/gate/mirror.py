@@ -1175,8 +1175,12 @@ class GitGate:
             if op["kind"] == "delete"
             else f"update {_HEADS_PREFIX}{branch} {new_sha} {gate_sha}"
         )
-        # The op resolves the branch either way, so its attic memory goes with it.
-        commands.append(f"delete {_ATTIC_PREFIX}{branch}")
+        # The op resolves the branch either way, so its attic memory goes with
+        # it.  Only an entry that exists is deleted: with a stale entry below
+        # the branch's name (``topic/x`` for ``topic``), git refuses to delete
+        # a missing ``topic``, and with it the whole transaction.
+        if (attic_sha := _read_refs(self._gate_path, _ATTIC_PREFIX).get(branch)) is not None:
+            commands.append(f"delete {_ATTIC_PREFIX}{branch} {attic_sha}")
         if (complaint := _update_refs(self._gate_path, commands)) is None:
             return backup_ref, None
         if self.branch_heads().get(branch) != gate_sha:
