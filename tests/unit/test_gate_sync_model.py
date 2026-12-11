@@ -657,6 +657,34 @@ class TestApplyPendingOps:
         assert _read_refs(gate._gate_path, _ATTIC_PREFIX) == attic
         assert gate.list_backups() == []
 
+    def test_stale_attic_entry_below_the_branch_does_not_block_the_op(self, tmp_path: Path) -> None:
+        """An attic entry left for ``topic/x`` is no reason to refuse an op on ``topic``."""
+        upstream = _make_upstream(tmp_path)
+        _commit(upstream, "file.txt", "v2\n")
+        _git(upstream, "branch", "topic")
+        gate = _make_gate(tmp_path, upstream)
+        gate.sync()
+        _git(
+            gate._gate_path,
+            "update-ref",
+            f"{_ATTIC_PREFIX}topic/x",
+            _heads(gate._gate_path)["topic"],
+        )
+        work = tmp_path / "force-pusher"
+        subprocess.run(
+            ["git", "clone", "-q", str(gate._gate_path), str(work)], check=True, capture_output=True
+        )
+        _git(work, "checkout", "-q", "topic")
+        _git(work, "reset", "-q", "--hard", "HEAD~1")
+        _commit(work, "agent.txt", "rewritten\n")
+        _git(work, "push", "-q", "--force", "origin", "HEAD:refs/heads/topic")
+        (op,) = gate.pending_ops()
+
+        result = gate.apply_pending_ops([op])
+
+        assert result["errors"] == []
+        assert _heads(gate._gate_path)["topic"] == op["upstream_sha"]
+
     def test_backups_can_be_opted_out(self, tmp_path: Path) -> None:
         upstream = _make_upstream(tmp_path)
         _git(upstream, "branch", "feature")
