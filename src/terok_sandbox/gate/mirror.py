@@ -650,8 +650,8 @@ class GitGate:
         Returns ``(migrated, errors, notes, applied, pending,
         gate_only_branches)``.  A pre-existing gate may still carry the
         destructive mirror configuration (``+refs/*:refs/*`` + prune);
-        that is normalised exactly once here, and the migration sync
-        classifies differently (no snapshot memory exists yet).
+        that is normalised exactly once here, and a migration sync whose
+        gate holds no snapshot memory yet classifies differently.
 
         The fetch puts upstream's heads into ``refs/terok/incoming/``.  The
         snapshot moves to them only after the attic holds every tip that
@@ -725,7 +725,11 @@ class GitGate:
                     if held != origin:
                         _git(gate_dir, "config", _SNAPSHOT_ORIGIN_KEY, origin, check=True)
                     applied, pending, gate_only = self._plan_and_apply_safe_ops(
-                        old_snapshot, heads, branches, first_sync=migrated, notes=notes
+                        old_snapshot,
+                        heads,
+                        branches,
+                        first_sync=migrated and not old_snapshot,
+                        notes=notes,
                     )
         except subprocess.TimeoutExpired:
             errors.append("Sync timed out")
@@ -836,10 +840,12 @@ class GitGate:
         sample waits for the next sync.
 
         *first_sync* marks the one sync right after migrating a mirror
-        gate: with no snapshot memory, heads absent upstream are surfaced
-        once as ``unknown_provenance`` pending deletes so stale
+        gate that holds no snapshot memory: heads absent upstream are
+        surfaced once as ``unknown_provenance`` pending deletes so stale
         squash-merge residue gets a cleanup offer; declining leaves them
-        as ordinary gate-only branches from the next sync on.
+        as ordinary gate-only branches from the next sync on.  A migrated
+        gate that holds snapshot memory — a mirror refspec added beside
+        the snapshot refspec, say — classifies its branches by it.
         """
         gate_dir = self._gate_path
         new_snapshot = _read_refs(gate_dir, _SNAPSHOT_PREFIX)
@@ -2041,11 +2047,11 @@ def _ensure_gate_config(gate_dir: Path | str) -> bool:
     [`_ensure_gate_protection`][terok_sandbox.gate.mirror._ensure_gate_protection].
     ``True`` means the destructive mirror configuration (``mirror = true``,
     ``+refs/*:refs/*``, which force-overwrote and pruned agent branches)
-    was actually present — the caller reports that one-time migration and
-    classifies the sync accordingly (no snapshot memory exists yet).  Every
-    gate made before the snapshot model was such a mirror clone.  Any other
-    fetch configuration — an origin added by hand, say — is replaced
-    without being taken for one.
+    was actually present — the caller reports that one-time migration, and
+    classifies the sync accordingly when the gate holds no snapshot memory
+    yet.  Every gate made before the snapshot model was such a mirror clone.
+    Any other fetch configuration — an origin added by hand, say — is
+    replaced without being taken for one.
 
     A migration write that fails raises: a fetch with the mirror
     configuration still in place would overwrite and prune agent
