@@ -2003,8 +2003,8 @@ def _ensure_gate_config(gate_dir: Path | str) -> bool:
     """Normalise the gate's git config; return whether this was a migration.
 
     Idempotently establishes the config facts the ref model rests on: the
-    snapshot fetch refspec, replacing whatever fetch configuration the
-    origin had, and the protection of
+    snapshot fetch refspec as the origin's only one, replacing whatever
+    fetch configuration it had, and the protection of
     [`_ensure_gate_protection`][terok_sandbox.gate.mirror._ensure_gate_protection].
     ``True`` means the destructive mirror configuration (``mirror = true``,
     ``+refs/*:refs/*``, which force-overwrote and pruned agent branches)
@@ -2021,7 +2021,7 @@ def _ensure_gate_config(gate_dir: Path | str) -> bool:
     had_mirror = _git(gate_dir, "config", "--get", "remote.origin.mirror").stdout.strip() == "true"
     refspecs = _git(gate_dir, "config", "--get-all", "remote.origin.fetch").stdout.split()
 
-    if had_mirror or _FETCH_REFSPEC not in refspecs:
+    if had_mirror or refspecs != [_FETCH_REFSPEC]:
         if had_mirror:
             _git(gate_dir, "config", "--unset-all", "remote.origin.mirror", check=True)
         _git(gate_dir, "config", "--replace-all", "remote.origin.fetch", _FETCH_REFSPEC, check=True)
