@@ -474,7 +474,7 @@ class GitGate:
 
     @property
     def _lock_path(self) -> Path:
-        """The file whose lock serialises the syncs of this gate.
+        """The file whose lock serialises the operations that change this gate.
 
         It lives beside the gate, not inside it: a sync may create the
         gate directory, or remove it and create it again.
@@ -482,15 +482,24 @@ class GitGate:
         return self._gate_path.with_name(f".{self._gate_path.name}.lock")
 
     @contextlib.contextmanager
-    def _one_sync_at_a_time(self) -> Iterator[None]:
-        """Hold this gate's sync lock; a second sync of the gate waits here.
+    def _one_operation_at_a_time(self) -> Iterator[None]:
+        """Hold this gate's lock; any other operation that changes the gate waits here.
 
         A sync reads the snapshot, replaces it, and plans from the
         difference.  Two syncs that interleave those steps plan from each
         other's snapshot, and one of them may fetch from another upstream.
+        A confirmed op or a restore that runs in the middle of a sync moves
+        a branch under the plan, and its attic clean-up races the attic
+        writes.  So every operation that changes the gate holds this lock:
+        sync, applying pending ops, and restoring, deleting or expiring
+        backups.  Pushes from containers do not take it; the
+        compare-and-swap on every ref move covers them.
+
         The lock is an advisory ``flock``, so it also holds between
         processes (the TUI poller and a CLI sync) and between threads.
         Closing the file releases it: a holder that dies cannot strand it.
+        It does not nest: a holder that calls a locking method of the same
+        gate waits for itself.
         """
         self._lock_path.parent.mkdir(parents=True, exist_ok=True)
         with self._lock_path.open("a") as lock:
@@ -546,11 +555,11 @@ class GitGate:
         gate-local work, which is exactly why it hides behind an explicit
         operator flag and never runs implicitly.
 
-        One sync runs per gate at a time.  A second one, from any process
-        or thread, waits until the first is done.
+        One operation that changes the gate runs at a time.  A second sync,
+        from any process or thread, waits until the first is done.
         """
         self._validate_gate()
-        with self._one_sync_at_a_time():
+        with self._one_operation_at_a_time():
             return self._sync(branches, force_reinit)
 
     def _sync(self, branches: list[str] | None, force_reinit: bool) -> GateSyncResult:
@@ -599,7 +608,7 @@ class GitGate:
             errors.append(head_error)
             success = False
 
-        if success and (expired := self.prune_backups()):
+        if success and (expired := self._prune_backups(self._backup_retention_days)):
             notes.append(f"expired {len(expired)} backup ref(s) past retention")
 
         # Refresh the non-bare clone cache from the bare mirror (best-effort).
@@ -1091,8 +1100,14 @@ class GitGate:
 
         Finishes with the same HEAD-alignment and clone-cache refresh a
         sync performs — deleting the branch HEAD points at is precisely
-        when healing matters.
+        when healing matters.  Holds the gate's lock throughout, so no
+        sync runs in between.
         """
+        with self._one_operation_at_a_time():
+            return self._apply_pending_ops(ops)
+
+    def _apply_pending_ops(self, ops: list[PendingOp]) -> ApplyPendingResult:
+        """Do the work of [`apply_pending_ops`][terok_sandbox.gate.mirror.GitGate.apply_pending_ops] under the gate's lock."""
         if ops and not _snapshot_settled(self._gate_path):
             incomplete = "the gate's upstream snapshot is incomplete; sync the gate first"
             return {"success": False, "applied": [], "backups": {}, "errors": [incomplete]}
@@ -1127,47 +1142,30 @@ class GitGate:
         return {"success": not errors, "applied": applied, "backups": backups, "errors": errors}
 
     def _apply_one_pending_op(self, op: PendingOp) -> tuple[str | None, str | None]:
-        """Perform one confirmed op; return ``(backup_ref, error)``.
+        """Perform one confirmed op in one ref transaction; return ``(backup_ref, error)``.
 
-        Exactly one of the two is meaningful: an error means the branch was
-        left untouched (malformed op, or the CAS guard found the branch
-        moved since the proposal — in which case the just-written backup is
-        removed again, since nothing was changed that could need it).
+        Exactly one of the two is meaningful: an error means nothing
+        changed — the op was malformed, the branch moved since the
+        proposal, or git refused another ref of the transaction (the
+        backup, say).
         """
-        ref = f"{_HEADS_PREFIX}{op['branch']}"
-        new_sha = op["upstream_sha"]
+        branch, gate_sha, new_sha = op["branch"], op["gate_sha"], op["upstream_sha"]
         if op["kind"] != "delete" and new_sha is None:
-            return None, f"{op['branch']}: force_update op carries no upstream sha"
-        # Backup before the change: between a delete and a later backup
-        # there would be a window where the old tip is unreferenced.
-        backup_ref = (
-            self._write_backup(op["branch"], op["gate_sha"]) if self._backups_enabled else None
+            return None, f"{branch}: force_update op carries no upstream sha"
+        backup_ref = _backup_ref(branch, gate_sha) if self._backups_enabled else None
+        commands = [f"update {backup_ref} {gate_sha}"] if backup_ref else []
+        commands.append(
+            f"delete {_HEADS_PREFIX}{branch} {gate_sha}"
+            if op["kind"] == "delete"
+            else f"update {_HEADS_PREFIX}{branch} {new_sha} {gate_sha}"
         )
-        if op["kind"] == "delete":
-            result = _git(self._gate_path, "update-ref", "-d", ref, op["gate_sha"])
-        else:
-            result = _git(self._gate_path, "update-ref", ref, cast("str", new_sha), op["gate_sha"])
-        if result.returncode != 0:
-            if backup_ref is not None:
-                _git(self._gate_path, "update-ref", "-d", backup_ref)
-            return None, f"{op['branch']}: branch moved since the op was proposed — not applied"
-        # The op resolved the branch either way — the attic memory is moot.
-        _git(self._gate_path, "update-ref", "-d", f"{_ATTIC_PREFIX}{op['branch']}")
-        return backup_ref, None
-
-    def _write_backup(self, branch: str, sha: str) -> str | None:
-        """Save *sha* as a timestamped backup ref for *branch*; return its name.
-
-        The ref name carries the wall-clock stamp retention runs on and the
-        abbreviated tip for human eyes; the ref itself pins the full sha.
-        Failure to back up is deliberately non-fatal — ``None`` tells the
-        caller no backup exists, and the ``logAllRefUpdates=always`` reflog
-        remains the last-resort trail.
-        """
-        stamp = datetime.now(UTC).strftime(_BACKUP_STAMP_FORMAT)
-        ref = f"{_BACKUP_PREFIX}{branch}/{stamp}-{sha[:12]}"
-        result = _git(self._gate_path, "update-ref", ref, sha)
-        return ref if result.returncode == 0 else None
+        # The op resolves the branch either way, so its attic memory goes with it.
+        commands.append(f"delete {_ATTIC_PREFIX}{branch}")
+        if (complaint := _update_refs(self._gate_path, commands)) is None:
+            return backup_ref, None
+        if self.branch_heads().get(branch) != gate_sha:
+            return None, f"{branch}: branch moved since the op was proposed — not applied"
+        return None, f"{branch}: not applied — {complaint}"
 
     def branch_heads(self) -> dict[str, str]:
         """Return ``{branch: sha}`` for every ``refs/heads/*`` in the gate.
@@ -1203,8 +1201,14 @@ class GitGate:
         Age is the ref-name timestamp — when the backup was *taken*, the
         only clock that matters for "have I had a chance to notice".  With
         retention ``0`` (or a nonexistent gate) nothing is ever expired.
+        Holds the gate's lock.
         """
         days = self._backup_retention_days if older_than_days is None else older_than_days
+        with self._one_operation_at_a_time():
+            return self._prune_backups(days)
+
+    def _prune_backups(self, days: int) -> list[str]:
+        """Expire the backups older than *days*; the caller holds the gate's lock."""
         if days <= 0 or not self._gate_path.exists():
             return []
         cutoff = datetime.now(UTC) - timedelta(days=days)
@@ -1223,14 +1227,16 @@ class GitGate:
         Returns an error message, or ``None`` on success.  Only refs
         under the backup namespace are deletable through here — this is
         an operator-facing op and must not become a generic ref eraser.
+        Holds the gate's lock.
         """
         if not ref.startswith(_BACKUP_PREFIX):
             return f"not a backup ref: {ref}"
-        # ``update-ref -d`` deletes a missing ref "successfully" — verify
-        # first so the caller learns the ref was already gone.
-        if _git(self._gate_path, "show-ref", "--verify", "--quiet", ref).returncode != 0:
-            return f"no such backup: {ref}"
-        result = _git(self._gate_path, "update-ref", "-d", ref)
+        with self._one_operation_at_a_time():
+            # ``update-ref -d`` deletes a missing ref "successfully" — verify
+            # first so the caller learns the ref was already gone.
+            if _git(self._gate_path, "show-ref", "--verify", "--quiet", ref).returncode != 0:
+                return f"no such backup: {ref}"
+            result = _git(self._gate_path, "update-ref", "-d", ref)
         if result.returncode != 0:
             return f"could not delete {ref}: {result.stderr.strip() or 'unknown error'}"
         return None
@@ -1239,17 +1245,24 @@ class GitGate:
         """Move a branch back to the tip a backup ref pinned.
 
         Restoring is itself a destructive op, so it plays by the gate's
-        own rules: the tip being replaced is backed up first (a restore
-        can always be un-restored), the move is compare-and-swap against
-        the tip observed here (a branch that moved mid-restore is an
-        error, not a silent clobber), and a restore that cannot take its
-        safety backup is refused outright — unlike the push hook, an
-        operator-invoked op *can* fail loud before acting.  A branch the
-        backup outlived (deleted since) is simply recreated.
+        own rules: the tip being replaced is backed up in the same ref
+        transaction that moves the branch (a restore can always be
+        un-restored, and a restore whose backup git refuses does not
+        happen — unlike the push hook, an operator-invoked op *can* fail
+        loud before acting), and the move is compare-and-swap against the
+        tip observed here (a branch that moved mid-restore is an error,
+        not a silent clobber).  A branch the backup outlived (deleted
+        since) is simply recreated.  Holds the gate's lock, so no sync
+        runs in between.
         """
         branch, _, leaf = ref.removeprefix(_BACKUP_PREFIX).rpartition("/")
         if not ref.startswith(_BACKUP_PREFIX) or not branch or not _BACKUP_STAMP_RE.match(leaf):
             return _restore_error(ref, "not a backup ref")
+        with self._one_operation_at_a_time():
+            return self._restore_backup(branch, leaf)
+
+    def _restore_backup(self, branch: str, leaf: str) -> RestoreBackupResult:
+        """Restore *branch* from its backup *leaf*; the caller holds the gate's lock."""
         target_sha = _read_refs(self._gate_path, _BACKUP_PREFIX).get(f"{branch}/{leaf}")
         if target_sha is None:
             return _restore_error(branch, "backup ref no longer exists")
@@ -1259,22 +1272,13 @@ class GitGate:
             return RestoreBackupResult(
                 branch=branch, restored_sha=target_sha, previous_backup_ref=None, error=None
             )
-        previous_backup: str | None = None
-        if current_tip is not None:
-            previous_backup = self._write_backup(branch, current_tip)
-            if previous_backup is None:
-                return _restore_error(branch, "could not back up the current tip — restore refused")
-        result = _git(
-            self._gate_path,
-            "update-ref",
-            f"{_HEADS_PREFIX}{branch}",
-            target_sha,
-            current_tip if current_tip is not None else _ZERO_SHA,
-        )
-        if result.returncode != 0:
-            if previous_backup is not None:
-                _git(self._gate_path, "update-ref", "-d", previous_backup)
-            return _restore_error(branch, "branch moved during the restore — not applied")
+        previous_backup = _backup_ref(branch, current_tip) if current_tip is not None else None
+        commands = [f"update {previous_backup} {current_tip}"] if previous_backup else []
+        commands.append(f"update {_HEADS_PREFIX}{branch} {target_sha} {current_tip or _ZERO_SHA}")
+        if (complaint := _update_refs(self._gate_path, commands)) is not None:
+            if self.branch_heads().get(branch) != current_tip:
+                return _restore_error(branch, "branch moved during the restore — not applied")
+            return _restore_error(branch, f"restore refused — {complaint}")
         return RestoreBackupResult(
             branch=branch,
             restored_sha=target_sha,
@@ -1926,11 +1930,31 @@ def _move_snapshot(gate_dir: Path | str, old: dict[str, str], new: dict[str, str
         f"delete {_INCOMING_PREFIX}{name}" for name in _read_refs(gate_dir, _INCOMING_PREFIX)
     ]
     for commands in (leaving, arriving):
-        if not commands:
-            continue
-        result = _git(gate_dir, "update-ref", "--stdin", input_text="\n".join(commands) + "\n")
-        if result.returncode != 0:
-            raise RuntimeError(f"snapshot update failed: {result.stderr.strip()}")
+        if commands and (complaint := _update_refs(gate_dir, commands)) is not None:
+            raise RuntimeError(f"snapshot update failed: {complaint}")
+
+
+def _update_refs(gate_dir: Path | str, commands: list[str]) -> str | None:
+    """Run *commands* as one ``update-ref --stdin`` transaction; return git's complaint, if any.
+
+    Git performs every command or none, so a refused command — a
+    compare-and-swap that finds its ref moved, a name that clashes —
+    leaves every ref of the transaction as it was.
+    """
+    result = _git(gate_dir, "update-ref", "--stdin", input_text="\n".join(commands) + "\n")
+    if result.returncode == 0:
+        return None
+    return result.stderr.strip() or f"git update-ref exited with {result.returncode}"
+
+
+def _backup_ref(branch: str, sha: str) -> str:
+    """Name the backup of *sha* for *branch*: ``refs/terok/backup/<branch>/<stamp>-<sha12>``.
+
+    The name carries the wall-clock stamp retention runs on and the
+    abbreviated tip for human eyes; the ref itself pins the full sha.
+    """
+    stamp = datetime.now(UTC).strftime(_BACKUP_STAMP_FORMAT)
+    return f"{_BACKUP_PREFIX}{branch}/{stamp}-{sha[:12]}"
 
 
 def _snapshot_settled(gate_dir: Path | str) -> bool:
@@ -2038,12 +2062,11 @@ def _normalise_fresh_gate(gate_dir: Path | str) -> None:
         if not f"refs/{ref}".startswith(keep)
     ]
     if commands:
-        subprocess.run(  # nosec B603 B607 - argv built from fixed verbs + repo-relative paths - binary PATH lookup is the cross-distro contract
-            ["git", "-C", str(gate_dir), "update-ref", "--stdin"],
-            executable=require_host_tool("git"),
-            input="\n".join(commands) + "\n",
-            capture_output=True,
-            text=True,
+        _git(
+            gate_dir,
+            "update-ref",
+            "--stdin",
+            input_text="\n".join(commands) + "\n",
             timeout=60,
             check=True,
         )

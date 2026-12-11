@@ -24,6 +24,7 @@ import pytest
 from terok_sandbox.gate import mirror
 from terok_sandbox.gate.mirror import (
     _ATTIC_PREFIX,
+    _BACKUP_PREFIX,
     _BACKUP_STAMP_FORMAT,
     _FETCH_REFSPEC,
     _INCOMING_PREFIX,
@@ -611,6 +612,21 @@ class TestApplyPendingOps:
         assert "moved since" in result["errors"][0]
         assert _heads(gate._gate_path)["feature"] == pushed
         assert result["backups"] == {} and gate.list_backups() == []
+
+    def test_refused_backup_refuses_the_op(self, tmp_path: Path) -> None:
+        """The backup, the branch change and the attic entry move together or not at all."""
+        gate, op = self._pending_after_delete(tmp_path)
+        attic = _read_refs(gate._gate_path, _ATTIC_PREFIX)
+        # A ref named like the branch's backup directory clashes with every backup of it.
+        _git(gate._gate_path, "update-ref", f"{_BACKUP_PREFIX}feature", op["gate_sha"])
+
+        result = gate.apply_pending_ops([op])
+
+        assert result["success"] is False
+        assert result["errors"][0].startswith("feature: not applied — ")
+        assert _heads(gate._gate_path)["feature"] == op["gate_sha"]
+        assert attic and _read_refs(gate._gate_path, _ATTIC_PREFIX) == attic
+        assert gate.list_backups() == []
 
     def test_backups_can_be_opted_out(self, tmp_path: Path) -> None:
         upstream = _make_upstream(tmp_path)
@@ -1586,22 +1602,24 @@ class TestUpstreamUrlChanged:
         assert _heads(gate._gate_path)["master"] == tip
 
 
+def _another_operation_would_wait(gate: GitGate) -> bool:
+    """Return whether the gate's lock is held right now, as a second operation sees it."""
+    with gate._lock_path.open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
+
+
 class TestOverlappingSyncs:
-    """One sync runs per gate at a time."""
+    """One operation that changes the gate runs at a time."""
 
     def test_sync_holds_the_gate_lock_until_it_is_done(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         upstream = _make_upstream(tmp_path)
         gate = _make_gate(tmp_path, upstream, clone_cache_base=tmp_path / "cache")
-
-        def second_sync_would_wait() -> bool:
-            with gate._lock_path.open("a") as lock:
-                try:
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    return True
-            return False
 
         phases = ("_sync_from_upstream", "_align_gate_head", "_refresh_clone_cache")
         locked: list[str] = []
@@ -1610,7 +1628,7 @@ class TestOverlappingSyncs:
             real = getattr(GitGate, phase)
 
             def watched(self: GitGate, *args: object, **kwargs: object) -> object:
-                if second_sync_would_wait():
+                if _another_operation_would_wait(gate):
                     locked.append(phase)
                 return real(self, *args, **kwargs)
 
@@ -1621,7 +1639,41 @@ class TestOverlappingSyncs:
 
         assert gate.sync()["success"] is True
         assert locked == list(phases)
-        assert second_sync_would_wait() is False
+        assert _another_operation_would_wait(gate) is False
+
+    @pytest.mark.parametrize("operation", ["apply", "restore", "delete", "prune"])
+    def test_every_ref_change_happens_under_the_gate_lock(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+    ) -> None:
+        """Confirmed ops and backup upkeep change refs only while they hold the lock."""
+        upstream = _make_upstream(tmp_path)
+        _git(upstream, "branch", "feature")
+        gate = _make_gate(tmp_path, upstream)
+        gate.sync()
+        _git(upstream, "branch", "-D", "feature")
+        (op,) = gate.sync()["pending"]
+        backup = "" if operation == "apply" else gate.apply_pending_ops([op])["backups"]["feature"]
+        expired = f"{_BACKUP_PREFIX}feature/20200101T000000Z-{op['gate_sha'][:12]}"
+        _git(gate._gate_path, "update-ref", expired, op["gate_sha"])
+        run = {
+            "apply": lambda: gate.apply_pending_ops([op])["success"],
+            "restore": lambda: gate.restore_backup(backup)["error"] is None,
+            "delete": lambda: gate.delete_backup(backup) is None,
+            "prune": lambda: gate.prune_backups(older_than_days=1) == [expired],
+        }[operation]
+        real_git = mirror._git
+        locked: list[bool] = []
+
+        def watched(cwd: Path, *args: str, **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if args[0] == "update-ref":
+                locked.append(_another_operation_would_wait(gate))
+            return real_git(cwd, *args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(mirror, "_git", watched)
+
+        assert run() is True
+        assert locked and all(locked)
+        assert _another_operation_would_wait(gate) is False
 
 
 class TestHiddenNamespace:
