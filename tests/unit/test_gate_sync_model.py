@@ -1036,6 +1036,18 @@ class TestMigration:
         assert result["pending"] == [] and result["gate_only_branches"] == ["feat/x"]
         assert _git(gate_dir, "config", "--get-all", "remote.origin.fetch") == _FETCH_REFSPEC
 
+    def test_mirror_refspec_beside_the_snapshot_refspec_migrates_once(self, tmp_path: Path) -> None:
+        """A mirror refspec added next to the snapshot one is removed, so it is reported once."""
+        upstream = _make_upstream(tmp_path)
+        gate = _make_gate(tmp_path, upstream)
+        gate.sync()
+        _git(gate._gate_path, "config", "--add", "remote.origin.fetch", "+refs/*:refs/*")
+
+        first, second = gate.sync(), gate.sync()
+
+        assert first["migrated"] is True and second["migrated"] is False
+        assert _git(gate._gate_path, "config", "--get-all", "remote.origin.fetch") == _FETCH_REFSPEC
+
     def test_second_sync_treats_unknowns_as_gate_only(self, tmp_path: Path) -> None:
         upstream, gate_dir = self._mirror_gate(tmp_path)
         _git(upstream, "branch", "-D", "feature")
