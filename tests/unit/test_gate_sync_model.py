@@ -1172,6 +1172,22 @@ class TestMigration:
         assert second["migrated"] is False
         assert _git(gate._gate_path, "config", "--get-all", "remote.origin.fetch") == _FETCH_REFSPEC
 
+    def test_gate_with_snapshot_memory_offers_no_cleanup_when_it_migrates(
+        self, tmp_path: Path
+    ) -> None:
+        """The snapshot memory classifies the branches: gate-only work is not offered for deletion."""
+        upstream = _make_upstream(tmp_path)
+        gate = _make_gate(tmp_path, upstream)
+        gate.sync()
+        _agent_push(tmp_path, gate._gate_path, "feature")
+        _git(gate._gate_path, "config", "--add", "remote.origin.fetch", "+refs/*:refs/*")
+
+        result = gate.sync()
+
+        assert result["migrated"] is True
+        assert result["pending"] == []
+        assert result["gate_only_branches"] == ["feature"]
+
     def test_second_sync_treats_unknowns_as_gate_only(self, tmp_path: Path) -> None:
         upstream, gate_dir = self._mirror_gate(tmp_path)
         _git(upstream, "branch", "-D", "feature")
