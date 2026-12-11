@@ -1138,6 +1138,18 @@ class TestRemotelessGate:
 
         assert _git(gate_dir, "symbolic-ref", "HEAD") == "refs/heads/trunk"
 
+    def test_head_starts_on_main_without_a_configured_default(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Whatever git's own default is on this host."""
+        for key, value in {"COUNT": "1", "KEY_0": "init.defaultBranch", "VALUE_0": "trunk"}.items():
+            monkeypatch.setenv(f"GIT_CONFIG_{key}", value)
+        gate_dir = tmp_path / "gate" / "proj.git"
+
+        GitGate(scope="proj", gate_path=gate_dir).sync()
+
+        assert _git(gate_dir, "symbolic-ref", "HEAD") == "refs/heads/main"
+
     def test_gate_directory_gets_the_usual_permissions(self, tmp_path: Path) -> None:
         gate_dir = tmp_path / "gate" / "proj.git"
         usual = tmp_path / "usual"

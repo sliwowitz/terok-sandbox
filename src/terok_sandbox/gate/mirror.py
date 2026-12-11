@@ -282,6 +282,7 @@ _INCOMING_PREFIX = "refs/terok/incoming/"
 _HEADS_PREFIX = "refs/heads/"
 _FETCH_REFSPEC = f"+{_HEADS_PREFIX}*:{_SNAPSHOT_PREFIX}*"
 _MIRROR_REFSPEC = "+refs/*:refs/*"  # what ``git clone --mirror`` configures
+_UNCONFIGURED_DEFAULT_BRANCH = "main"  # where a gate without an upstream starts
 _INCOMING_REFSPEC = f"+{_HEADS_PREFIX}*:{_INCOMING_PREFIX}*"
 #: Gate config key naming the upstream that the snapshot holds in full.
 _SNAPSHOT_ORIGIN_KEY = "terok.snapshotOrigin"
@@ -353,7 +354,8 @@ class GitGate:
         upstream_url:
             Git upstream URL to sync from.
         default_branch:
-            Branch name used for staleness comparisons.
+            Branch name used for staleness comparisons, and the branch a
+            gate without an upstream starts on (``main`` when unset).
         use_personal_ssh:
             When ``True``, skip the vault socket entirely and let git fall
             through to the user's ``~/.ssh`` keys / loaded agent.  Default
@@ -2141,22 +2143,23 @@ def _init_remoteless_gate(gate_dir: Path, default_branch: str | None = None) -> 
 
     Used for projects without an upstream: the container can still push to
     the gate (it behaves like any other bare repo), but there is nothing
-    for the host to fetch.  ``HEAD`` starts on *default_branch* when one
-    is given, so a clone of the gate checks out the branch the project
-    works on; without one, git's own default applies.
+    for the host to fetch.  ``HEAD`` starts on *default_branch*, or on
+    ``main`` when none is given, so a clone of the gate checks out the
+    branch the project works on, whatever git's own default is on this
+    host.
 
     ``git init`` creates the repo beside *gate_dir*, and the repo moves
     into place once the init succeeded.  A failed init (an invalid branch
     name, say) leaves nothing that the next sync would take for an
     existing gate.
     """
-    initial_branch = [f"--initial-branch={default_branch}"] if default_branch else []
+    initial_branch = f"--initial-branch={default_branch or _UNCONFIGURED_DEFAULT_BRANCH}"
     gate_dir.parent.mkdir(parents=True, exist_ok=True)
     staging = gate_dir.with_name(f".{gate_dir.name}.init")
     shutil.rmtree(staging, ignore_errors=True)  # left behind by an init that died
     try:
         subprocess.run(  # nosec B603 B607 - argv built from fixed verbs + repo-relative paths - binary PATH lookup is the cross-distro contract
-            ["git", "init", "--bare", *initial_branch, str(staging)],
+            ["git", "init", "--bare", initial_branch, str(staging)],
             executable=require_host_tool("git"),
             check=True,
             capture_output=True,
