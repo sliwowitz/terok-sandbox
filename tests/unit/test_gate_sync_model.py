@@ -1007,6 +1007,19 @@ class TestMigration:
             != 0
         )
 
+    def test_hand_added_origin_is_no_migration(self, tmp_path: Path) -> None:
+        """Only a mirror clone's configuration counts; any other is merely normalised."""
+        gate_dir = _make_remoteless_gate(tmp_path, "feat/x")
+        upstream = _make_upstream(tmp_path)
+        _git(gate_dir, "remote", "add", "origin", str(upstream))
+        gate = GitGate(scope="proj", gate_path=gate_dir, upstream_url=str(upstream))
+
+        result = gate.sync()
+
+        assert result["success"] is True and result["migrated"] is False
+        assert result["pending"] == [] and result["gate_only_branches"] == ["feat/x"]
+        assert _git(gate_dir, "config", "--get-all", "remote.origin.fetch") == _FETCH_REFSPEC
+
     def test_second_sync_treats_unknowns_as_gate_only(self, tmp_path: Path) -> None:
         upstream, gate_dir = self._mirror_gate(tmp_path)
         _git(upstream, "branch", "-D", "feature")
