@@ -1266,6 +1266,21 @@ class TestUpstreamConfiguredLater:
         assert result["success"] is False
         assert "could not be determined" in result["errors"][0]
 
+    def test_staleness_tells_a_branch_upstream_lacks_from_an_unreachable_upstream(
+        self, tmp_path: Path
+    ) -> None:
+        gate_dir = _make_remoteless_gate(tmp_path, "main")
+        empty, nowhere = _make_empty_upstream(tmp_path), tmp_path / "nowhere.git"
+
+        def staleness_error(upstream: Path) -> str | None:
+            gate = GitGate(
+                scope="proj", gate_path=gate_dir, upstream_url=str(upstream), default_branch="main"
+            )
+            return gate.compare_vs_upstream().error
+
+        assert staleness_error(empty) == "Branch 'main' is not on upstream"
+        assert staleness_error(nowhere) == "Could not reach upstream"
+
 
 class TestUpstreamUrlChanged:
     """The gate's origin follows the configured upstream URL."""

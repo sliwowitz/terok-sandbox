@@ -283,6 +283,7 @@ _HEADS_PREFIX = "refs/heads/"
 _FETCH_REFSPEC = f"+{_HEADS_PREFIX}*:{_SNAPSHOT_PREFIX}*"
 _MIRROR_REFSPEC = "+refs/*:refs/*"  # what ``git clone --mirror`` configures
 _UNCONFIGURED_DEFAULT_BRANCH = "main"  # where a gate without an upstream starts
+_LS_REMOTE_NO_MATCH = 2  # ``git ls-remote --exit-code``: answered, but no such ref
 _INCOMING_REFSPEC = f"+{_HEADS_PREFIX}*:{_INCOMING_PREFIX}*"
 #: Gate config key naming the upstream that the snapshot holds in full.
 _SNAPSHOT_ORIGIN_KEY = "terok.snapshotOrigin"
@@ -1347,7 +1348,7 @@ class GitGate:
             )
 
         upstream_info = _get_upstream_head(self._upstream_url, branch, env)
-        if upstream_info is None:
+        if upstream_info is None or upstream_info["commit_hash"] is None:
             return GateStalenessInfo(
                 branch=branch,
                 gate_head=gate_head,
@@ -1356,7 +1357,11 @@ class GitGate:
                 commits_behind=None,
                 commits_ahead=None,
                 last_checked=now,
-                error="Could not reach upstream",
+                error=(
+                    "Could not reach upstream"
+                    if upstream_info is None
+                    else f"Branch {branch!r} is not on upstream"
+                ),
             )
 
         upstream_head = upstream_info["commit_hash"]
@@ -2179,11 +2184,12 @@ def _get_upstream_head(upstream_url: str, branch: str, env: dict) -> dict | None
     """Query upstream HEAD ref using git ls-remote (cheap, no object download).
 
     Returns:
-        Dict with keys: commit_hash, ref_name, upstream_url
-        or None if query fails.
+        Dict with keys: commit_hash, ref_name, upstream_url — commit_hash
+        is ``None`` when upstream answered but has no such branch (an empty
+        repository, say) — or None if the query fails.
     """
     try:
-        cmd = ["git", "ls-remote", upstream_url, f"refs/heads/{branch}"]
+        cmd = ["git", "ls-remote", "--exit-code", upstream_url, f"refs/heads/{branch}"]
         result = subprocess.run(  # nosec B603 - resolved host git, internally assembled argv
             cmd,
             executable=require_host_tool("git"),
@@ -2193,6 +2199,12 @@ def _get_upstream_head(upstream_url: str, branch: str, env: dict) -> dict | None
             timeout=30,
         )
 
+        if result.returncode == _LS_REMOTE_NO_MATCH:
+            return {
+                "commit_hash": None,
+                "ref_name": f"refs/heads/{branch}",
+                "upstream_url": upstream_url,
+            }
         if result.returncode != 0:
             return None
 
