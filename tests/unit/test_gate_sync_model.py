@@ -89,7 +89,7 @@ def _agent_push(tmp_path: Path, gate_dir: Path, branch: str, *, start: str = "ma
     _git(work, "checkout", "-q", start)
     if name != start:
         _git(work, "checkout", "-q", "-b", name)
-    sha = _commit(work, "agent.txt", f"work on {branch}\n")
+    sha = _commit(work, "agent.txt", f"work on {branch} in {work.name}\n")
     _git(work, "push", "-q", "origin", f"HEAD:refs/heads/{name}")
     return sha
 
@@ -480,6 +480,80 @@ class TestPendingForces:
         (op,) = result["pending"]
         assert op["branch"] == "dev" and op["lossless"] is True
         assert _read_refs(gate._gate_path, _ATTIC_PREFIX) == {"dev": synced_dev}
+
+
+class TestGateAheadOfUpstream:
+    """Work the gate holds ahead of upstream proposes nothing until upstream rewrites."""
+
+    def test_branch_ahead_of_upstream_proposes_nothing(self, tmp_path: Path) -> None:
+        upstream = _make_upstream(tmp_path)
+        gate = _make_gate(tmp_path, upstream)
+        gate.sync()
+        pushed = _agent_push(tmp_path, gate._gate_path, "master")
+
+        result = gate.sync()
+
+        assert result["success"] is True and result["pending"] == []
+        assert _heads(gate._gate_path)["master"] == pushed
+        assert gate.pending_ops() == []
+
+    def test_partly_published_branch_proposes_nothing(self, tmp_path: Path) -> None:
+        upstream = _make_upstream(tmp_path)
+        gate = _make_gate(tmp_path, upstream)
+        gate.sync()
+        published = _agent_push(tmp_path, gate._gate_path, "master")
+        gate.sync()
+        _git(upstream, "pull", "-q", "--ff-only", str(gate._gate_path), "master")
+        pushed = _agent_push(tmp_path, gate._gate_path, "master")
+
+        result = gate.sync()
+
+        assert _git(upstream, "rev-parse", "master") == published
+        assert result["pending"] == [] and gate.pending_ops() == []
+        assert _heads(gate._gate_path)["master"] == pushed
+
+    def test_both_sides_moving_is_labelled_diverged(self, tmp_path: Path) -> None:
+        upstream = _make_upstream(tmp_path)
+        gate = _make_gate(tmp_path, upstream)
+        gate.sync()
+        _agent_push(tmp_path, gate._gate_path, "master")
+        _commit(upstream, "file.txt", "v2\n")
+
+        result = gate.sync()
+
+        (op,) = result["pending"]
+        assert op["kind"] == "force_update" and op["reason"] == "diverged"
+        assert op["lossless"] is False and op["gate_only_commits"] == 1
+        assert gate.pending_ops() == result["pending"]
+
+    def test_upstream_rewind_is_proposed_losslessly(self, tmp_path: Path) -> None:
+        """Upstream dropping commits is a rewrite, even though the gate is now ahead."""
+        upstream = _make_upstream(tmp_path)
+        _commit(upstream, "file.txt", "v2\n")
+        gate = _make_gate(tmp_path, upstream)
+        gate.sync()
+        _git(upstream, "reset", "-q", "--hard", "HEAD~1")
+
+        result = gate.sync()
+
+        (op,) = result["pending"]
+        assert op["kind"] == "force_update" and op["reason"] == "upstream_rewrite"
+        assert op["lossless"] is True and op["gate_only_commits"] == 0
+        assert op["upstream_sha"] == _git(upstream, "rev-parse", "master")
+        assert gate.pending_ops() == result["pending"]
+
+    def test_rewind_under_agent_work_is_lossy(self, tmp_path: Path) -> None:
+        upstream = _make_upstream(tmp_path)
+        _commit(upstream, "file.txt", "v2\n")
+        gate = _make_gate(tmp_path, upstream)
+        gate.sync()
+        _agent_push(tmp_path, gate._gate_path, "master")
+        _git(upstream, "reset", "-q", "--hard", "HEAD~1")
+
+        (op,) = gate.sync()["pending"]
+
+        assert op["reason"] == "upstream_rewrite"
+        assert op["lossless"] is False and op["gate_only_commits"] == 1
 
 
 class TestApplyPendingOps:

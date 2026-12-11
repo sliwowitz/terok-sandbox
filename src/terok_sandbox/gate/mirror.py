@@ -33,7 +33,10 @@ The gate keeps these ref namespaces, and the split is what makes sync safe:
   non-fast-forward move) is returned as a pending op and applied only via
   [`apply_pending_ops`][terok_sandbox.gate.mirror.GitGate.apply_pending_ops]
   after the operator confirmed it.  Agent work pushed to the gate but not
-  yet upstream therefore survives any number of syncs.
+  yet upstream therefore survives any number of syncs, and a branch that
+  the gate holds ahead of upstream proposes nothing at all — only an
+  upstream rewrite, or both sides moving, puts a branch up for a
+  confirmed force-update.
 - ``refs/terok/upstream/*`` — a private snapshot of upstream's heads.  It
   is the "what did upstream have last time" memory that classifies each
   branch: a gate head equal to its snapshot entry has no gate-local work
@@ -54,11 +57,12 @@ The gate keeps these ref namespaces, and the split is what makes sync safe:
   behind the named backups, ``logAllRefUpdates=always`` keeps the reflog
   as the unnamed last resort (``gc.reflogExpire``, 90 days by default).
 - ``refs/terok/attic/<branch>`` — the last upstream tip a branch had
-  before it went pending (deleted upstream, or rewritten while the gate
-  head stayed behind).  The snapshot forgets that tip at its next move,
-  but it is exactly what proves a pending op lossless —
-  so the attic keeps it until the branch is resolved (op applied, or gate
-  and upstream agree again).  First writer wins: across repeated upstream
+  before upstream stopped holding the gate head (deleted or rewritten
+  upstream, or work pushed to the gate).  The snapshot forgets that tip
+  at its next move, but it is exactly what proves a pending op lossless,
+  and what tells an upstream rewrite from work not yet published — so the
+  attic keeps it until the branch is resolved (op applied, or gate and
+  upstream agree again).  First writer wins: across repeated upstream
   rewrites the attic still names the last tip the gate was actually in
   sync with.
 
@@ -135,11 +139,14 @@ OpKind = Literal["create", "fast_forward", "force_update", "delete"]
 kinds sync applies on its own; ``force_update``/``delete`` only ever appear
 as pending ops."""
 
-PendingReason = Literal["upstream_rewrite", "upstream_delete", "unknown_provenance"]
-"""Why a destructive op is proposed.  ``unknown_provenance`` marks branches
-found during migration from a pre-snapshot mirror gate — upstream doesn't
-have them *now*, but whether it ever did is unknowable, so they are
-surfaced once and otherwise left alone."""
+PendingReason = Literal["upstream_rewrite", "diverged", "upstream_delete", "unknown_provenance"]
+"""Why a destructive op is proposed.  ``upstream_rewrite`` marks a branch
+whose upstream tip no longer holds the tip the gate was last in sync with:
+a force-push rewrote or rewound it.  ``diverged`` marks a branch that both
+sides moved: upstream went ahead while the gate gained commits of its own.
+``unknown_provenance`` marks branches found during migration from a
+pre-snapshot mirror gate — upstream doesn't have them *now*, but whether it
+ever did is unknowable, so they are surfaced once and otherwise left alone."""
 
 
 class AppliedOp(TypedDict):
@@ -519,7 +526,9 @@ class GitGate:
         ``pending`` proposals for
         [`apply_pending_ops`][terok_sandbox.gate.mirror.GitGate.apply_pending_ops];
         branches that exist only on the gate (agent work not yet upstream)
-        are listed in ``gate_only_branches`` and never touched.
+        are listed in ``gate_only_branches`` and never touched.  A branch
+        that the gate holds ahead of upstream is not touched either, and
+        proposes nothing unless upstream rewrites it.
 
         *branches* restricts the sync to the named branches (the auto-sync
         allowlist); the default full sync covers everything upstream has.
@@ -860,7 +869,14 @@ class GitGate:
         (not yet performed), a destructive
         [`PendingOp`][terok_sandbox.gate.mirror.PendingOp] proposal,
         ``"gate-only"`` for agent branches upstream never had, or ``None``
-        for a branch already up to date.
+        when there is nothing to do: the branch is up to date, or the gate
+        holds it ahead of upstream.
+
+        A gate head ahead of upstream is work that nobody published yet —
+        the normal state of a gate — so it proposes nothing, however many
+        syncs run.  It goes pending only when upstream rewrote the branch:
+        upstream's tip no longer holds *old_sha*, the tip the gate was last
+        in sync with.
         """
         if gate_sha is None:
             if upstream_sha is None:
@@ -877,10 +893,13 @@ class GitGate:
                     "old_sha": gate_sha,
                     "new_sha": upstream_sha,
                 }
+            rewritten = old_sha is not None and not self._upstream_contains(old_sha, upstream_sha)
+            if not rewritten and self._is_ancestor(upstream_sha, gate_sha):
+                return None
             return self._pending(
                 branch,
                 "force_update",
-                "upstream_rewrite",
+                "upstream_rewrite" if rewritten else "diverged",
                 gate_sha=gate_sha,
                 upstream_sha=upstream_sha,
                 old_sha=old_sha,
@@ -962,15 +981,16 @@ class GitGate:
         """Record in the attic the tips that the snapshot's next move erases.
 
         Moving the snapshot from *old_snapshot* to *new_snapshot* erases
-        the entry that proves a pending op lossless (and, for deletes,
-        that the branch ever came from upstream at all), so the *next*
-        sync — and any offline
+        the entry that proves a pending op lossless (for deletes, that the
+        branch ever came from upstream at all; for a gate head ahead of
+        upstream, that upstream did not rewrite the branch since), so the
+        *next* sync — and any offline
         [`pending_ops`][terok_sandbox.gate.mirror.GitGate.pending_ops]
         call — would be unable to classify it.  The attic records the tip
-        of the snapshot in place the first time a branch goes pending
-        (first writer wins).  That tip is right whether the move then
-        happens or not: any later move away from the same snapshot would
-        record the same one.
+        of the snapshot in place the first time upstream stops holding a
+        gate head (first writer wins).  That tip is right whether the move
+        then happens or not: any later move away from the same snapshot
+        would record the same one.
 
         *heads* is the sample of the gate heads that the plan reads too.
         Entries of gate heads that are gone go first: such an entry is
@@ -1020,10 +1040,10 @@ class GitGate:
         """Recompute the pending destructive ops without touching the network.
 
         Compares the current gate heads against the snapshot and attic —
-        state the last sync left behind — so TUI badges and confirmation
-        dialogs can refresh cheaply (no fetch, no SSH signer).  The one
-        thing this cannot see is the one-shot ``unknown_provenance`` batch
-        a migration sync reports.
+        state the last sync left behind — with the rules sync classifies
+        by, so TUI badges and confirmation dialogs can refresh cheaply (no
+        fetch, no SSH signer).  The one thing this cannot see is the
+        one-shot ``unknown_provenance`` batch a migration sync reports.
 
         It proposes nothing between a switch and the sync that completes
         the move of the snapshot to the new upstream: the switch records
@@ -1038,40 +1058,30 @@ class GitGate:
 
         pending: list[PendingOp] = []
         for branch, gate_sha in sorted(heads.items()):
-            if (upstream_sha := snapshot.get(branch)) is not None:
-                if gate_sha != upstream_sha and not self._is_ancestor(gate_sha, upstream_sha):
-                    pending.append(
-                        self._pending(
-                            branch,
-                            "force_update",
-                            "upstream_rewrite",
-                            gate_sha=gate_sha,
-                            upstream_sha=upstream_sha,
-                            old_sha=attic.get(branch),
-                        )
-                    )
-            elif (attic_sha := attic.get(branch)) is not None:
-                pending.append(
-                    self._pending(
-                        branch,
-                        "delete",
-                        "upstream_delete",
-                        gate_sha=gate_sha,
-                        upstream_sha=None,
-                        old_sha=attic_sha,
-                    )
-                )
+            op = self._classify_branch(
+                branch,
+                gate_sha=gate_sha,
+                upstream_sha=snapshot.get(branch),
+                old_sha=attic.get(branch),
+                first_sync=False,
+            )
+            if isinstance(op, dict) and op["kind"] in ("force_update", "delete"):
+                pending.append(cast("PendingOp", op))
         return pending
 
     def apply_pending_ops(self, ops: list[PendingOp]) -> ApplyPendingResult:
         """Apply operator-confirmed destructive ops, backing up every old tip.
 
-        Each op is guarded by compare-and-swap on the ``gate_sha`` it was
-        proposed against: a branch that moved since (an agent pushed) fails
-        *that op only* and stays untouched — confirmations never apply to
-        state the operator didn't see.  Unless backups are disabled, the
-        old tip is first saved under ``refs/terok/backup/`` so even an
-        approved mistake is one ``update-ref`` away from recovery.
+        Each op is one ref transaction: unless backups are disabled, the
+        old tip is saved under ``refs/terok/backup/`` in the same
+        transaction that changes the branch and drops its attic entry, so
+        the three happen together or not at all.  Even an approved mistake
+        is therefore one ``update-ref`` away from recovery, and an op whose
+        backup git refuses is refused with it.  The branch change is
+        compare-and-swap on the ``gate_sha`` the op was proposed against: a
+        branch that moved since (an agent pushed) fails *that op only* and
+        stays untouched — confirmations never apply to state the operator
+        didn't see.
 
         Applies nothing while the snapshot holds entries of a former
         upstream (see
