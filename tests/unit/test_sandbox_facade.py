@@ -1090,6 +1090,14 @@ class TestSandbox:
         idx = cmd.index("--memory")
         assert cmd[idx + 1] == "4g"
 
+    @pytest.mark.parametrize("verb", ["run", "create"])
+    @pytest.mark.parametrize("size", ["2g", "0"])
+    def test_shm_size_in_podman_cmd(self, verb: str, size: str) -> None:
+        """Both launch paths pass an explicit shared memory size, including zero."""
+        with patch.object(Sandbox, "pre_start_args", return_value=[]):
+            cmd = Sandbox()._build_cmd(_make_spec(shm_size=size), verb)
+        assert cmd[cmd.index("--shm-size") + 1] == size
+
     def test_cpus_in_podman_cmd(self) -> None:
         """--cpus flag appears in the assembled podman command."""
         with (
@@ -1104,7 +1112,7 @@ class TestSandbox:
         assert cmd[idx + 1] == "2.0"
 
     def test_no_limits_omits_flags(self) -> None:
-        """Neither --memory nor --cpus appear when limits are None."""
+        """Omitted resource limits leave Podman's defaults in effect."""
         with (
             patch("subprocess.run") as mock_run,
             patch("builtins.print"),
@@ -1114,6 +1122,7 @@ class TestSandbox:
 
         cmd = mock_run.call_args[0][0]
         assert "--memory" not in cmd
+        assert "--shm-size" not in cmd
         assert "--cpus" not in cmd
 
     def test_caps_in_podman_cmd(self, tmp_path: Path) -> None:
