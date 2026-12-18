@@ -293,6 +293,9 @@ class RunSpec:
     memory: str | None = None
     """Podman ``--memory`` value (e.g. ``"4g"``, ``"512m"``).  ``None`` = unlimited."""
 
+    shm_size: str | None = None
+    """Size of ``/dev/shm`` for this container. ``None`` keeps Podman's default."""
+
     cpus: str | None = None
     """Podman ``--cpus`` value (e.g. ``"2.0"``, ``"0.5"``).  ``None`` = unlimited."""
 
@@ -842,6 +845,8 @@ class Sandbox:
 
         if spec.memory is not None:
             cmd += ["--memory", spec.memory]
+        if spec.shm_size is not None:
+            cmd += ["--shm-size", spec.shm_size]
         if spec.cpus is not None:
             cmd += ["--cpus", spec.cpus]
 

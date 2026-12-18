@@ -57,8 +57,7 @@ _DEFAULT_BYPASS_DURATION = "5m"
 """``shield.bypass_duration`` when unset — and when what is set is unusable."""
 
 _MEMORY_RE = re.compile(r"\d+(\.\d+)? ?[kKmMgGtTpP]?[iI]?[bB]?")
-"""Format check for ``run.memory`` — mirrors ``docker/go-units.sizeRegex``,
-which is what podman's ``--memory`` flag accepts.
+"""Podman size grammar for ``run.memory`` and ``run.shm_size`` (``docker/go-units``).
 
 Accepts ``"4g"``, ``"4gb"``, ``"4gib"``, ``"4 G"``, ``"512m"``, plain
 ``"1024"`` (bytes), all case-insensitive.  Format only — host-availability
@@ -576,6 +575,13 @@ class RawRunSection(BaseModel):
             "what podman accepts — see ``man podman-run(1)`` --memory."
         ),
     )
+    shm_size: str | None = Field(
+        default=None,
+        description=(
+            "Size of the container's ``/dev/shm`` (e.g. ``512m``, ``2g``, or bytes). "
+            "Zero means unlimited. Omit at both levels to use Podman's default."
+        ),
+    )
     cpus: str | None = Field(
         default=None,
         description=(
@@ -696,7 +702,7 @@ class RawRunSection(BaseModel):
         normalize_gpus(v)
         return v
 
-    @field_validator("memory", "cpus", mode="before")
+    @field_validator("memory", "shm_size", "cpus", mode="before")
     @classmethod
     def _normalise(cls, v: Any) -> Any:
         """Coerce numeric YAML inputs to str; blank strings to ``None``.
@@ -714,10 +720,10 @@ class RawRunSection(BaseModel):
             return None
         return v
 
-    @field_validator("memory", mode="after")
+    @field_validator("memory", "shm_size", mode="after")
     @classmethod
     def _validate_memory_format(cls, v: str | None) -> str | None:
-        """Reject malformed ``memory`` at parse time.
+        """Reject malformed memory sizes at parse time.
 
         Format only — semantic checks (host RAM, cgroup minimum) stay
         with podman.
@@ -725,10 +731,7 @@ class RawRunSection(BaseModel):
         if v is None:
             return v
         if not _MEMORY_RE.fullmatch(v):
-            raise ValueError(
-                f"memory {v!r}: expected podman-style size (e.g. ``4g``, "
-                "``512m``, ``4gib``); see man podman-run(1) --memory"
-            )
+            raise ValueError(f"{v!r}: expected podman-style size (e.g. ``4g``, ``512m``, ``4gib``)")
         return v
 
     @field_validator("cpus", mode="after")
