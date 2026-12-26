@@ -30,8 +30,12 @@ class BrokerContext:
 
     def matches(self, grant: Mapping[str, object]) -> bool:
         """Return whether a live grant belongs to this container's authorization context."""
-        return (grant.get("scope"), grant.get("subject"), grant.get("credential_set")) == (
-            self.scope,
-            self.subject,
-            self.credential_set,
-        )
+        return self.owns(grant) and grant.get("credential_set") == self.credential_set
+
+    def owns(self, grant: Mapping[str, object]) -> bool:
+        """Return whether a live grant was issued to this container's task.
+
+        For a grant that names no credential set of the task's: an SSH grant
+        carries its scope there, because keys are assigned to scopes.
+        """
+        return (grant.get("scope"), grant.get("subject")) == (self.scope, self.subject)

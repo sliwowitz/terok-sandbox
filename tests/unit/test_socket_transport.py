@@ -19,6 +19,7 @@ import pytest
 
 from terok_sandbox._util._net import harden_socket, prepare_socket_path, probe_unix_socket
 from terok_sandbox.config import SandboxConfig
+from terok_sandbox.vault.context import BrokerContext
 from terok_sandbox.vault.ssh.signer import (
     SSH_AGENT_IDENTITIES_ANSWER,
     SSH_AGENTC_REQUEST_IDENTITIES,
@@ -29,6 +30,9 @@ from terok_sandbox.vault.store.db import CredentialDB
 from tests.constants import MOCK_BASE
 
 MOCK_RUNTIME_DIR = MOCK_BASE / "runtime"
+
+_TASK = BrokerContext("proj", "task-1", "default")
+"""The task whose signer the socket tests start."""
 
 
 # ── probe_unix_socket ───────────────────────────────────────────────────
@@ -236,7 +240,9 @@ class TestSSHSignerUnixSocket:
         pub_blob = kp.public_blob
 
         sock_path = tmp_path / "ssh-agent.sock"
-        server = await start_ssh_signer(str(tmp_path / "test.db"), socket_path=str(sock_path))
+        server = await start_ssh_signer(
+            str(tmp_path / "test.db"), socket_path=str(sock_path), broker_context=_TASK
+        )
         try:
             assert sock_path.exists()
 
@@ -269,7 +275,9 @@ class TestSSHSignerUnixSocket:
         db.close()
 
         with pytest.raises(RuntimeError, match="Refusing to remove non-socket"):
-            await start_ssh_signer(str(tmp_path / "test.db"), socket_path=str(sock_path))
+            await start_ssh_signer(
+                str(tmp_path / "test.db"), socket_path=str(sock_path), broker_context=_TASK
+            )
 
     async def test_socket_removes_stale_socket(self, tmp_path: Path) -> None:
         """Stale socket file is cleaned up before binding."""
@@ -282,7 +290,9 @@ class TestSSHSignerUnixSocket:
         db = CredentialDB(tmp_path / "test.db", passphrase="test")
         db.close()
 
-        server = await start_ssh_signer(str(tmp_path / "test.db"), socket_path=str(sock_path))
+        server = await start_ssh_signer(
+            str(tmp_path / "test.db"), socket_path=str(sock_path), broker_context=_TASK
+        )
         try:
             assert sock_path.exists()
         finally:
@@ -295,7 +305,7 @@ class TestSSHSignerUnixSocket:
         db.close()
 
         with pytest.raises(ValueError, match="Either socket_path or host\\+port"):
-            await start_ssh_signer(str(tmp_path / "test.db"))
+            await start_ssh_signer(str(tmp_path / "test.db"), broker_context=_TASK)
 
 
 # The gate's foreground / CLI / systemd-install tests that lived here

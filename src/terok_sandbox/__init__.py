@@ -124,6 +124,7 @@ _LAZY: dict[str, str] = {
     "CheckVerdict": "doctor:CheckVerdict",
     "DoctorCheck": "doctor:DoctorCheck",
     "make_kernel_keyring_quota_check": "doctor:make_kernel_keyring_quota_check",
+    "make_service_confinement_check": "doctor:make_service_confinement_check",
     "sandbox_doctor_checks": "doctor:sandbox_doctor_checks",
     # Git gate
     "AppliedOp": "gate.mirror:AppliedOp",
@@ -343,6 +344,7 @@ if TYPE_CHECKING:
         CheckVerdict,
         DoctorCheck,
         make_kernel_keyring_quota_check,
+        make_service_confinement_check,
         sandbox_doctor_checks,
     )
     from .gate.hooks import PUSH_MARKER_FILENAME
@@ -633,6 +635,7 @@ __all__ = [
     "CheckVerdict",
     "DoctorCheck",
     "make_kernel_keyring_quota_check",
+    "make_service_confinement_check",
     "sandbox_doctor_checks",
     # Container diagnostics (on-host supervisor/sidecar artifact paths)
     "ContainerDiagnostics",

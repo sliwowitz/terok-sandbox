@@ -113,8 +113,24 @@ The launch sidecar snapshots that non-secret policy.  Each secret-holder
 resolves it after process hardening but before installing Landlock, so an
 operator-selected `passphrase_command` may use its normal files while the
 long-lived service cannot.
-On kernels where the complete Landlock policy is unavailable, startup logs
-whether confinement was partial or not applied.
+On kernels where the complete Landlock policy is unavailable (before Linux 6.2),
+startup logs whether confinement was partial or not applied, and
+`terok-sandbox doctor` reports it for the host.  With
+`services.require_confinement: true` these services refuse to start instead.
+A container keeps the setting that it was created with: recreate it to apply a
+change.
+A debug launch leaves the services unconfined in either case, so that a debugger
+can attach.
+
+The signer answers a container only for a token issued to that container's own
+task, and signs only an SSH login or a git signature (`gpg.format = ssh`).
+Host sockets of `ssh serve` are the operator's own and sign anything.
+
+The vault resolves a provider's download redirects itself, without the
+credential.  No hop may lead further inside than the provider: from a public
+provider to public addresses only, from one on a private network also to that
+kind of network, and to the host's loopback or link-local addresses only when
+the provider is there too.
 
 ## Headless setup (data-center terminals)
 

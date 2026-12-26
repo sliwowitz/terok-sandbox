@@ -266,6 +266,7 @@ async def _run_vault(cfg: SidecarConfig, paths: SupervisorPaths, stop: asyncio.E
     the decrypted credential store's session key, which the hardening
     floor keeps out of core dumps, ptrace, and swap.
     """
+    from terok_sandbox.vault.daemon.audit import credential_audit_log_path
     from terok_sandbox.vault.daemon.token_broker import TcpBind, UnixBind, VaultProxy
 
     bind: UnixBind | TcpBind
@@ -280,6 +281,7 @@ async def _run_vault(cfg: SidecarConfig, paths: SupervisorPaths, stop: asyncio.E
         broker_context=cfg.broker_context,
         bind=bind,
         routes_path=_routes_path(cfg),
+        audit_path=credential_audit_log_path(cfg.db_path.parent),
         runtime_dir=cfg.runtime_dir,
         passphrase=cfg._resolved_passphrase,
     )
@@ -306,6 +308,7 @@ async def _run_signer(cfg: SidecarConfig, paths: SupervisorPaths, stop: asyncio.
             )
         server = await start_ssh_signer(
             db_path=str(cfg.db_path),
+            broker_context=cfg.broker_context,
             host="127.0.0.1",
             port=cfg.ssh_signer_port,
             passphrase=cfg._resolved_passphrase,
@@ -313,6 +316,7 @@ async def _run_signer(cfg: SidecarConfig, paths: SupervisorPaths, stop: asyncio.
     else:
         server = await start_ssh_signer(
             db_path=str(cfg.db_path),
+            broker_context=cfg.broker_context,
             socket_path=str(paths.ssh_signer_socket),
             passphrase=cfg._resolved_passphrase,
         )
@@ -426,27 +430,38 @@ def run_child(service: str, container_id: str, sidecar_path: Path) -> int:
 
         install_hooks(paths.gate_socket.parent / _GATE_HOOKS_DIRNAME)
 
-    if not cfg.allow_debugger and service not in {"verdict", "wayland"}:
-        # Pin filesystem path access to this service's lane.  Verdict is
-        # intentionally exempt: it is the small Podman/nsenter broker, whose
-        # job requires the operator's container-runtime state.  Debug mode
-        # likewise keeps paths open for dump/trace tools. The Wayland wrapper
-        # confines its external proxy immediately before exec instead.
-        #
-        # This is path isolation, not a same-UID kernel-keyring boundary:
-        # vault and signer still resolve the shared vault key through the
-        # existing desktop-keyring and session-cache policies. Process memory has the separate
-        # ``harden_self`` floor above.
-        fs = confine_filesystem(
-            (*_SYSTEM_READABLE_ROOTS, *_readable_paths(service, cfg)),
-            _writable_paths(service, cfg, paths),
-        )
-        if fs.partially_confined:
-            _logger.warning("%s child filesystem-confinement partial: %s", service, fs.reason)
-        elif not fs.confined:
-            _logger.warning("%s child filesystem-confinement not applied: %s", service, fs.reason)
+    if not _confine(service, cfg, paths):
+        _logger.error("%s child: services.require_confinement is set — refusing", service)
+        return _EXIT_START_FAILED
 
     return asyncio.run(_drive(service, runner, cfg, paths))
+
+
+def _confine(service: str, cfg: SidecarConfig, paths: SupervisorPaths) -> bool:
+    """Pin filesystem path access to *service*'s lane; return whether it may run.
+
+    Verdict is intentionally exempt: it is the small Podman/nsenter broker,
+    whose job requires the operator's container-runtime state.  Debug mode
+    likewise keeps paths open for dump/trace tools, required confinement or
+    not: it is the operator's explicit choice for one launch.  The Wayland
+    wrapper confines its external proxy immediately before exec instead.
+
+    This is path isolation, not a same-UID kernel-keyring boundary: vault and
+    signer still resolve the shared vault key through the existing
+    desktop-keyring and session-cache policies.  Process memory has the
+    separate ``harden_self`` floor.
+    """
+    if cfg.allow_debugger or service in {"verdict", "wayland"}:
+        return True
+    fs = confine_filesystem(
+        (*_SYSTEM_READABLE_ROOTS, *_readable_paths(service, cfg)),
+        _writable_paths(service, cfg, paths),
+    )
+    if fs.partially_confined:
+        _logger.warning("%s child filesystem-confinement partial: %s", service, fs.reason)
+    elif not fs.confined:
+        _logger.warning("%s child filesystem-confinement not applied: %s", service, fs.reason)
+    return fs.confined or not cfg.require_confinement
 
 
 def _resolve_service_passphrase(service: str, cfg: SidecarConfig) -> str | None:

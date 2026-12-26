@@ -9,7 +9,7 @@ import asyncio
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from aiohttp import ClientSession, WSMsgType, WSServerHandshakeError, web
@@ -33,12 +33,20 @@ from terok_sandbox.vault.daemon.token_broker import (
     _on_startup,
     _path_matches_prefix,
     _proxy_websocket,
+    _Reach,
     _refresh_all,
     _requested_websocket_protocols,
     _RouteTable,
     _TokenDB,
 )
 from terok_sandbox.vault.store.db import CredentialDB
+from tests.constants import (
+    HOST_ADDRESSES,
+    LOCALHOST,
+    PRIVATE_ADDRESSES,
+    PUBLIC_ADDRESSES,
+    SECOND_LOOPBACK,
+)
 
 # ── Health endpoint ──────────────────────────────────────────────────────
 
@@ -471,13 +479,14 @@ def _static_marker_env(tmp_path: Path):
         str(tmp_path / "test.db"),
         str(routes),
         broker_context=BrokerContext("proj", "t1", "default"),
+        accept_markers=True,
     )
 
 
 @pytest.mark.needs_loopback  # binds an aiohttp loopback server; krun TSI refuses it
 @pytest.mark.asyncio
 class TestStaticPhantomMarker:
-    """Verify the static PHANTOM_CREDENTIALS_MARKER is accepted by the token broker."""
+    """Verify that the static marker is accepted on a transport private to the container."""
 
     async def test_static_marker_routes_to_claude(self, _static_marker_env) -> None:
         """Static marker resolves to the anthropic credential (502 since upstream is down)."""
@@ -524,6 +533,7 @@ class TestStaticPhantomMarker:
             str(tmp_path / "test.db"),
             str(routes),
             broker_context=BrokerContext("proj", "t1", "default"),
+            accept_markers=True,
         )
 
         async with TestClient(TestServer(app)) as client:
@@ -1098,10 +1108,12 @@ class TestForwardingPath:
             json.dumps({"codex": {"upstream": f"http://127.0.0.1:{upstream_server.port}"}})
         )
 
+        audit_path = tmp_path / "credential_audit.jsonl"
         broker_app = _build_app(
             str(tmp_path / "test.db"),
             str(routes),
             broker_context=BrokerContext("proj", "t1", "default"),
+            audit_path=audit_path,
         )
         async with TestClient(TestServer(broker_app)) as client:
             async with client.ws_connect(
@@ -1115,6 +1127,13 @@ class TestForwardingPath:
                 assert await ws.receive_str() == "echo:hello"
 
         await upstream_server.close()
+
+        audit = [json.loads(line) for line in audit_path.read_text().splitlines()]
+        assert [(line["status"], line["outcome"]) for line in audit] == [
+            (101, "websocket_open"),
+            (101, "websocket_closed"),
+        ]
+        assert {line["path"] for line in audit} == {"/v1/realtime"}
 
     async def test_response_body_and_encoding_pass_through_undecoded(self, _forwarding_env) -> None:
         """The broker forwards the upstream body verbatim, keeping Content-Encoding.
@@ -1553,6 +1572,7 @@ class TestWebsocketProxy:
             upstream_url="ws://upstream.example/realtime",
             headers={},
             provider="codex",
+            audit=AsyncMock(),
         )
 
         assert response is client_ws
@@ -1600,6 +1620,7 @@ class TestWebsocketProxy:
             upstream_url="ws://upstream.example/realtime",
             headers={},
             provider="codex",
+            audit=AsyncMock(),
         )
 
         assert response is client_ws
@@ -1623,16 +1644,19 @@ class TestWebsocketProxy:
             def ws_connect(self, *_args: object, **_kwargs: object) -> _BoomContext:
                 return _BoomContext()
 
+        audit = AsyncMock()
         response = await _proxy_websocket(
             SimpleNamespace(headers=CIMultiDict()),
             session=_Session(),
             upstream_url="ws://upstream.example/realtime",
             headers={},
             provider="codex",
+            audit=audit,
         )
 
         assert response.status == 502
         assert response.text == "Upstream websocket failed"
+        audit.assert_awaited_once_with(status=502, outcome="upstream_error")
 
     async def test_upstream_error_frame_closes_client_with_1011(self, monkeypatch) -> None:
         """An upstream ERROR frame tears the bridge down via the logged 1011 path.
@@ -1663,6 +1687,7 @@ class TestWebsocketProxy:
             upstream_url="ws://upstream.example/realtime",
             headers={},
             provider="codex",
+            audit=AsyncMock(),
         )
 
         assert response is client_ws
@@ -1692,6 +1717,7 @@ class TestWebsocketProxy:
             upstream_url="ws://upstream.example/realtime",
             headers={},
             provider="codex",
+            audit=AsyncMock(),
         )
 
         assert response is client_ws
@@ -2222,7 +2248,7 @@ class TestRedirectFollowing:
         return app
 
     @staticmethod
-    def _wire_broker(tmp_path: Path, upstream_port: int) -> str:
+    def _wire_broker(tmp_path: Path, upstream_port: int, host: str = LOCALHOST) -> str:
         """Write a DB + routes pointing provider ``gh`` at the upstream; return its token."""
         db = CredentialDB(tmp_path / "test.db", passphrase="test")
         db.store_credential("default", "gh", {"type": "pat", "token": "gh-real-pat"})
@@ -2233,7 +2259,7 @@ class TestRedirectFollowing:
             json.dumps(
                 {
                     "gh": {
-                        "upstream": f"http://127.0.0.1:{upstream_port}",
+                        "upstream": f"http://{host}:{upstream_port}",
                         "auth_header": "Authorization",
                         "auth_prefix": "token ",
                     }
@@ -2295,6 +2321,81 @@ class TestRedirectFollowing:
         await upstream.close()
 
         assert seen["storage_auth"] == "unset"  # storage was never reached
+
+    @pytest.mark.parametrize("target_host", [LOCALHOST, "localhost"])
+    @pytest.mark.parametrize("hops", [1, 2])
+    async def test_redirect_never_leads_further_inside_than_the_provider(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target_host: str, hops: int
+    ) -> None:
+        """No hop reaches the host's own services, by address or by name.
+
+        The provider and the first of two hops listen on a second loopback
+        address that this test counts as public.
+        """
+        from aiohttp import web as _web
+        from aiohttp.test_utils import TestClient, TestServer
+
+        classify = _Reach.of
+        monkeypatch.setattr(
+            _Reach, "of", lambda ip: _Reach.PUBLIC if ip == SECOND_LOOPBACK else classify(ip)
+        )
+        reached: list[str] = []
+
+        async def _inside(request: _web.Request) -> _web.Response:
+            """A service of the host that no redirect may reach."""
+            reached.append(request.path)
+            return _web.Response(text="internal")
+
+        inside_app = _web.Application()
+        inside_app.router.add_get("/secret", _inside)
+        inside = TestServer(inside_app, host=LOCALHOST)
+        await inside.start_server()
+        target = f"http://{target_host}:{inside.port}/secret"
+
+        async def _logs(request: _web.Request) -> _web.Response:
+            """Redirect inwards, directly or over one more public hop."""
+            raise _web.HTTPFound(target if hops == 1 else str(request.url.with_path("/hop")))
+
+        async def _hop(_request: _web.Request) -> _web.Response:
+            """The second public hop."""
+            raise _web.HTTPFound(target)
+
+        upstream_app = _web.Application()
+        upstream_app.router.add_get("/logs", _logs)
+        upstream_app.router.add_get("/hop", _hop)
+        upstream = TestServer(upstream_app, host=SECOND_LOOPBACK)
+        await upstream.start_server()
+        token = self._wire_broker(tmp_path, upstream.port, host=SECOND_LOOPBACK)
+
+        broker_app = _build_app(
+            str(tmp_path / "test.db"),
+            str(tmp_path / "routes.json"),
+            broker_context=BrokerContext("proj", "t1", "default"),
+        )
+        async with TestClient(TestServer(broker_app)) as client:
+            resp = await client.get("/logs", headers={"Authorization": f"Bearer {token}"})
+            assert (resp.status, await resp.text()) == (
+                502,
+                "Upstream request failed: address not permitted",
+            )
+        await upstream.close()
+        await inside.close()
+        assert reached == []
+
+
+@pytest.mark.parametrize(
+    ("reach", "addresses"),
+    [
+        (_Reach.PUBLIC, PUBLIC_ADDRESSES),
+        (_Reach.PRIVATE, PRIVATE_ADDRESSES),
+        (_Reach.HOST, HOST_ADDRESSES),
+    ],
+)
+def test_reach_sorts_addresses_from_the_outside_in(
+    reach: _Reach, addresses: tuple[str, ...]
+) -> None:
+    """A redirect limit is only as good as the class each address falls into."""
+    assert {address: _Reach.of(address) for address in addresses} == dict.fromkeys(addresses, reach)
 
 
 @pytest.mark.needs_loopback  # binds an aiohttp loopback server; krun TSI refuses it

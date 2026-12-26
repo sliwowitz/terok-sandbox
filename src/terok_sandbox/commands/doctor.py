@@ -35,6 +35,7 @@ def _handle_doctor(*, cfg: SandboxConfig | None = None) -> None:
     from ..doctor import (
         make_kernel_keyring_quota_check,
         make_recovery_acknowledged_check,
+        make_service_confinement_check,
         sandbox_doctor_checks,
     )
     from ..launch import make_stray_sidecar_check
@@ -55,6 +56,7 @@ def _handle_doctor(*, cfg: SandboxConfig | None = None) -> None:
         ),
         make_recovery_acknowledged_check(),
         make_kernel_keyring_quota_check(),
+        make_service_confinement_check(cfg),
         make_stray_sidecar_check(cfg),
         make_orphan_supervisor_check(),
     ]

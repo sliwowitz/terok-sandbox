@@ -9,6 +9,7 @@ import asyncio
 import json
 import os
 import stat
+import threading
 import unittest.mock
 from pathlib import Path
 
@@ -70,6 +71,72 @@ class TestAuditWriter:
         assert len(lines) == 50
         seen = sorted(json.loads(line)["i"] for line in lines)
         assert seen == list(range(50))
+
+    @pytest.mark.asyncio
+    async def test_a_line_cut_short_spoils_no_other(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A full disk takes part of a line without an error; the next line starts afresh."""
+        path = tmp_path / "audit.jsonl"
+        writer = AuditWriter(path)
+        try:
+            await writer.write({"a": 1})
+            assert writer._fh is not None
+            whole = writer._fh
+            writer._fh = unittest.mock.Mock(write=lambda line: whole.write(line[:3]))
+            await writer.write({"b": 2})
+            writer._fh = whole
+            await writer.write({"c": 3})
+        finally:
+            await writer.close()
+        lines = path.read_text().splitlines()
+        assert [json.loads(lines[0]), json.loads(lines[2])] == [{"a": 1}, {"c": 3}]
+        assert len(lines) == 3
+        assert "3 of 8 bytes written" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_a_cancelled_caller_keeps_the_order_of_lines(self, tmp_path: Path) -> None:
+        """The line of a caller cancelled mid-write lands, ahead of the one written after it."""
+        path = tmp_path / "audit.jsonl"
+        writer = AuditWriter(path)
+        started, go = threading.Event(), threading.Event()
+        append = asyncio.to_thread
+
+        async def _slow_first(write, line):
+            def _write() -> int:
+                started.set()
+                go.wait(5)
+                return write(line)
+
+            return await append(_write)
+
+        try:
+            with unittest.mock.patch(
+                "terok_sandbox.vault.daemon.audit.asyncio.to_thread", side_effect=_slow_first
+            ):
+                first = asyncio.create_task(writer.write({"i": 1}))
+                await append(started.wait, 5)
+                first.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await first
+                second = asyncio.create_task(writer.write({"i": 2}))
+                await asyncio.sleep(0)
+                go.set()
+                await second
+        finally:
+            await writer.close()
+        assert [json.loads(line)["i"] for line in path.read_text().splitlines()] == [1, 2]
+
+    @pytest.mark.asyncio
+    async def test_each_line_is_one_append(self, tmp_path: Path) -> None:
+        """Every container's broker appends to this file, so a long line must not go out in parts."""
+        writer = AuditWriter(tmp_path / "audit.jsonl")
+        await writer.write({"x": 0})
+        with unittest.mock.patch.object(writer, "_fh", wraps=writer._fh) as handle:
+            await writer.write({"path": "/" + "é" * 20_000})
+        handle.write.assert_called_once()
+        await writer.close()
+        assert len((tmp_path / "audit.jsonl").read_bytes().splitlines()) == 2
 
     @pytest.mark.asyncio
     async def test_file_permissions_are_owner_only(self, tmp_path: Path) -> None:

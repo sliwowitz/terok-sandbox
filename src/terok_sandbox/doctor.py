@@ -15,9 +15,15 @@ container (vault token broker TCP, SSH signer TCP) and shield firewall state.
 from __future__ import annotations
 
 import os
+import subprocess  # nosec B404
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .config import SandboxConfig
 
 # ---------------------------------------------------------------------------
 # Shared protocol types — imported by terok-executor and terok
@@ -386,6 +392,62 @@ def make_kernel_keyring_quota_check() -> DoctorCheck:
             "Restart the host to reclaim leaked container kernel keyrings, or set"
             " `[containers] keyring = false` in containers.conf to stop the leak"
             f" ({_KERNEL_KEYRING_DOC_URL})."
+        ),
+    )
+
+
+#: What a supervisor child does to itself before it serves, run in a throwaway
+#: process because the restriction can never be lifted again.
+_CONFINEMENT_PROBE = """\
+from terok_util import confine_filesystem, harden_self
+harden_self()
+report = confine_filesystem([], [])
+print(report.reason)
+raise SystemExit(not report.confined)
+"""
+
+
+def make_service_confinement_check(cfg: SandboxConfig) -> DoctorCheck:
+    """Warn when this kernel cannot confine the per-container services to their files.
+
+    Without Landlock the vault, signer, gate and clearance processes run with
+    the operator's whole file access; each says so only in its container's
+    supervisor log.  An error when ``services.require_confinement`` is set,
+    because then those services do not start.
+
+    Host-level like
+    [`make_recovery_acknowledged_check`][terok_sandbox.doctor.make_recovery_acknowledged_check]:
+    the kernel is the same for every container.
+    """
+
+    def _eval(_rc: int, _stdout: str, _stderr: str) -> CheckVerdict:
+        try:
+            probe = subprocess.run(  # nosec B603 - fixed argv
+                [sys.executable, "-c", _CONFINEMENT_PROBE],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return CheckVerdict("warn", f"cannot probe service confinement: {exc}")
+        reason = probe.stdout.strip() or "the probe gave no answer"
+        if probe.returncode == 0:
+            return CheckVerdict("ok", reason)
+        if cfg.require_confinement:
+            return CheckVerdict(
+                "error",
+                f"{reason} — services.require_confinement keeps task services from starting",
+            )
+        return CheckVerdict("warn", f"task services run without full file confinement: {reason}")
+
+    return DoctorCheck(
+        category="host",
+        label="Service confinement",
+        probe_cmd=[],
+        evaluate=_eval,
+        host_side=True,
+        fix_description=(
+            "Run a kernel with Landlock enabled, Linux 6.2 or later for the complete policy."
         ),
     )
 

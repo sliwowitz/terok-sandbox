@@ -37,6 +37,7 @@ from terok_sandbox.supervisor.children import (
     _RUNNERS,
     SERVICE_NAMES,
     _arm_parent_death_signal,
+    _confine,
     _ensure_socket_dirs,
     _install_signal_handlers,
     _readable_paths,
@@ -821,6 +822,7 @@ class TestVaultRunner:
         assert captured["db_path"] == (tmp_path / "vault.db")
         assert captured["broker_context"] == BrokerContext("proj", "t1", "default")
         assert captured["routes_path"] == tmp_path / "routes.json"
+        assert captured["audit_path"] == tmp_path / "credential_audit.jsonl"
         assert captured["passphrase"] == "test-passphrase"
         assert captured["stopped"] is True
 
@@ -868,6 +870,7 @@ class TestSignerRunner:
         ) as start:
             await _run_signer(_socket_cfg(tmp_path), paths, _preset_stop())
         start.assert_awaited_once()
+        assert start.await_args.kwargs["broker_context"] == BrokerContext("proj", "t1", "default")
         assert start.await_args.kwargs["passphrase"] == "test-passphrase"
         server.close.assert_called_once()
         server.wait_closed.assert_awaited_once()
@@ -882,6 +885,7 @@ class TestSignerRunner:
             new=AsyncMock(return_value=server),
         ) as start:
             await _run_signer(_tcp_cfg(tmp_path), paths, _preset_stop())
+        assert start.await_args.kwargs["broker_context"] == BrokerContext("proj", "t1", "default")
         assert start.await_args.kwargs["host"] == "127.0.0.1"
         assert start.await_args.kwargs["port"] == 22002
 
@@ -1253,6 +1257,50 @@ class TestConfinementWiring:
         ):
             assert run_child("clearance", "abc123def456", sidecar) == 0
         assert "filesystem-confinement partial: ABI 2 cannot deny truncation" in caplog.text
+
+    def test_a_debug_launch_serves_unconfined_although_confinement_is_required(self) -> None:
+        """``--debug`` is the operator's word for one launch, and it opens every path."""
+        cfg = MagicMock(allow_debugger=True, require_confinement=True)
+        with patch("terok_sandbox.supervisor.children.confine_filesystem") as confine:
+            assert _confine("vault", cfg, MagicMock())
+        confine.assert_not_called()
+
+    @pytest.mark.parametrize("partially_confined", [False, True])
+    def test_required_confinement_refuses_to_serve(
+        self, tmp_path: Path, partially_confined: bool
+    ) -> None:
+        """With ``services.require_confinement`` a service never runs on less than the full policy."""
+        from terok_util import LandlockReport
+
+        sidecar = tmp_path / "demo.json"
+        sidecar.write_text(
+            json.dumps(
+                {
+                    "container_name": "demo",
+                    "broker_context": {
+                        "scope": "proj",
+                        "subject": "t1",
+                        "credential_set": "default",
+                    },
+                    "ipc_mode": "socket",
+                    "db_path": str(tmp_path / "vault.db"),
+                    "runtime_dir": str(tmp_path / "rt" / "sandbox"),
+                    "require_confinement": True,
+                }
+            )
+        )
+        runner = AsyncMock()
+        with (
+            patch(
+                "terok_sandbox.supervisor.children.confine_filesystem",
+                return_value=LandlockReport(False, "unsupported", partially_confined),
+            ),
+            patch.dict(
+                "terok_sandbox.supervisor.children._RUNNERS", {"vault": runner}, clear=False
+            ),
+        ):
+            assert run_child("vault", "abc123def456", sidecar) == 4
+        runner.assert_not_called()
 
 
 class TestPolicyConfinesOnTheLiveKernel:

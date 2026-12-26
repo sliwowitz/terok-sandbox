@@ -118,3 +118,17 @@ FAKE_CONTAINER_NAME = "demo-task-7"
 
 PUBLIC_DNS_PROBE = ("1.1.1.1", 53)
 """Public DNS endpoint the matrix 'internet' capability probe connects to."""
+
+# ── Addresses by how far inside the host's network they lie ──────────────────
+
+PUBLIC_ADDRESSES = ("8.8.8.8", "2001:4860:4860::8888", "::ffff:8.8.8.8")
+"""Globally routable, the last one IPv4 written as IPv6."""
+
+PRIVATE_ADDRESSES = ("10.0.0.5", "172.16.0.5", LAN_HOST_IP, "100.64.0.5", "fd00::5")
+"""A LAN, a carrier's or VPN's shared space, an IPv6 ULA."""
+
+HOST_ADDRESSES = (LOCALHOST, "0.0.0.0", "169.254.169.254", "::1", "fe80::1", "::ffff:127.0.0.1")
+"""The host itself: loopback, the unspecified address, link-local with cloud metadata."""
+
+SECOND_LOOPBACK = "127.0.0.2"
+"""A second address servers can bind on, to stand in for a remote host."""
