@@ -900,6 +900,8 @@ class Sandbox:
         except FileNotFoundError:
             raise SystemExit("podman not found; please install podman")
         except subprocess.CalledProcessError as exc:
+            # The fallback message and chained tracebacks both render the command.
+            exc.cmd = redact_env_args(exc.cmd)
             check_gpu_error(exc)
             stderr = (exc.stderr or b"").decode(errors="replace")
             msg = f"Container launch failed:\n{stderr.strip()}" if stderr else str(exc)

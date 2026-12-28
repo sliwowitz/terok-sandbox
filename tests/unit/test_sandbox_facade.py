@@ -587,6 +587,32 @@ class TestSandbox:
         assert "-e" in cmd
         assert "alpine:latest" in cmd
 
+    @pytest.mark.parametrize("verb", ["run", "create"])
+    def test_gate_remote_reaches_only_podman(
+        self, verb: str, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Neither the launch log nor a failure without stderr exposes the gate token."""
+        sandbox = Sandbox()
+        token = "terok-g-test"
+        url = sandbox.gate_url(sandbox.config.gate_base_path / "demo.git", token)
+
+        def fail(cmd: list[str], **kwargs) -> None:
+            assert f"GATE_REMOTE_URL={url}" in cmd
+            raise subprocess.CalledProcessError(125, cmd)
+
+        with (
+            patch("subprocess.run", side_effect=fail),
+            patch.object(sandbox, "pre_start_args", return_value=[]),
+            pytest.raises(SystemExit) as caught,
+        ):
+            getattr(sandbox, verb)(_make_spec(env={"GATE_REMOTE_URL": url}))
+
+        log = capsys.readouterr().out
+        assert "GATE_REMOTE_URL=<redacted>" in log
+        assert token not in log
+        assert token not in str(caught.value)
+        assert token not in str(caught.value.__cause__)
+
     def test_run_retains_container_by_default(self) -> None:
         """Without ephemeral, the assembled command carries no --rm."""
         with (
