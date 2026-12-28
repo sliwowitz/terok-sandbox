@@ -64,7 +64,7 @@ The gate keeps these ref namespaces, and the split is what makes sync safe:
   at its next move, but it is exactly what proves a pending op lossless,
   and what tells an upstream rewrite from work not yet published — so the
   attic keeps it until the branch is resolved (op applied, or gate and
-  upstream agree again — the snapshot move that records the agreement
+  upstream agree again — the ref update that records the agreement
   drops the entry in the same ref transaction).  First writer wins: across
   repeated upstream rewrites the attic still names the last tip the gate
   was actually in sync with.
@@ -656,12 +656,10 @@ class GitGate:
         The fetch puts upstream's heads into ``refs/terok/incoming/``.  The
         snapshot moves to them only after the attic holds every tip that
         the move erases, so a failure at any step loses no tip that a
-        pending op needs.  The same move drops the attic entries of the
-        branches whose sampled head upstream holds again, so neither a push
-        that follows the move nor a sync that stops after it leaves an
-        entry from before that agreement.  The move empties the incoming
-        namespace, and
-        incoming refs that are left over make the next sync fetch in full.
+        pending op needs.  The same move drops the attic entries of branches
+        whose sampled heads already match upstream.  A fast-forward drops
+        its own entry only if it succeeds.  The move empties the incoming
+        namespace; leftover incoming refs make the next sync fetch in full.
         So does a snapshot that does not hold the configured upstream in
         full (``terok.snapshotOrigin`` names the upstream that it holds):
         a selection would refresh only part of it.
@@ -874,7 +872,7 @@ class GitGate:
             if op == "gate-only":
                 gate_only.append(branch)
             elif op["kind"] in ("create", "fast_forward"):
-                if error := self._apply_ref_cas(op):
+                if error := self._apply_ref_cas(op, attic_sha=attic.get(branch)):
                     notes.append(error)
                 else:
                     applied.append(op)
@@ -998,21 +996,23 @@ class GitGate:
             "gate_only_commits": gate_only_commits,
         }
 
-    def _apply_ref_cas(self, op: AppliedOp) -> str | None:
+    def _apply_ref_cas(self, op: AppliedOp, *, attic_sha: str | None = None) -> str | None:
         """Apply a safe op via compare-and-swap; return an error note on race.
 
         ``git update-ref <ref> <new> <old>`` refuses to move a ref that
         isn't exactly at ``<old>`` — the all-zeros form means "must not
         exist yet".  A concurrent container push therefore fails the op
-        cleanly instead of being clobbered; the next sync re-plans against
-        the pushed state.
+        cleanly instead of being clobbered.  Retire the last synced tip
+        in the same transaction so a lost race keeps it for the next sync.
         """
         ref = f"{_HEADS_PREFIX}{op['branch']}"
         new_sha = op["new_sha"] or _ZERO_SHA
         old_sha = op["old_sha"] or _ZERO_SHA
-        result = _git(self._gate_path, "update-ref", ref, new_sha, old_sha)
-        if result.returncode != 0:
-            return f"skipped {op['kind']} of {op['branch']}: ref moved during sync"
+        commands = [f"update {ref} {new_sha} {old_sha}"]
+        if attic_sha is not None:
+            commands.append(f"delete {_ATTIC_PREFIX}{op['branch']} {attic_sha}")
+        if _update_refs(self._gate_path, commands) is not None:
+            return f"skipped {op['kind']} of {op['branch']}: ref moved during sync or locked"
         return None
 
     def _remember_pending(
@@ -1057,19 +1057,13 @@ class GitGate:
     ) -> dict[str, str]:
         """Return the attic entries that moving the snapshot to *new_snapshot* resolves.
 
-        A branch is resolved once gate and upstream agree again: upstream
-        holds the gate's tip, at its head or behind it.  The answer judges
-        the gate by *heads*, the sample that the attic writes and the plan
-        read too, so one sync acts on one view of the gate.  The entries
-        leave in the move's own transaction: neither a push that follows
-        the move nor a sync that stops after it can leave an entry from
-        before the agreement, which would let a later upstream rewind pass
-        for gate work not yet published.
+        Only matching tips already agree.  A gate head behind upstream
+        still needs a fast-forward, which a concurrent push can prevent.
         """
         return {
             branch: sha
             for branch, sha in _read_refs(self._gate_path, _ATTIC_PREFIX).items()
-            if branch in heads and self._upstream_contains(heads[branch], new_snapshot.get(branch))
+            if branch in heads and heads[branch] == new_snapshot.get(branch)
         }
 
     def _upstream_contains(self, gate_sha: str, upstream_sha: str | None) -> bool:
@@ -1087,10 +1081,8 @@ class GitGate:
         fetch, no SSH signer).  The one thing this cannot see is the
         one-shot ``unknown_provenance`` batch a migration sync reports.
 
-        It proposes nothing between a switch and the sync that completes
-        the move of the snapshot to the new upstream: the switch records
-        the new origin before the snapshot moves, so until then the
-        snapshot holds entries of the former upstream.
+        It proposes nothing while a snapshot move is incomplete: even
+        without a switch of origin, a deleted branch may have returned.
         """
         if not self._gate_path.exists() or not _snapshot_settled(self._gate_path):
             return []
@@ -2004,17 +1996,16 @@ def _backup_ref(branch: str, sha: str) -> str:
 
 
 def _snapshot_settled(gate_dir: Path | str) -> bool:
-    """Return whether every snapshot entry comes from the recorded origin.
+    """Return whether the snapshot is complete and belongs to the recorded origin.
 
-    ``terok.snapshotOrigin`` names the origin that the snapshot last
-    moved to in full.  A switch records the new origin before the
-    snapshot moves to it, so until the move completes the key names the
-    former origin.  A gate last synced before the key existed has none:
-    its snapshot comes from its recorded origin, unless a move did not
-    finish and left incoming refs behind.
+    Incoming refs mark an unfinished move even when the origin stayed
+    the same.  A switch can also leave the former origin recorded in
+    ``terok.snapshotOrigin``; gates last synced before that key have none.
     """
+    if _read_refs(gate_dir, _INCOMING_PREFIX):
+        return False
     if not (held := _git(gate_dir, "config", "--get", _SNAPSHOT_ORIGIN_KEY).stdout.strip()):
-        return not _read_refs(gate_dir, _INCOMING_PREFIX)
+        return True
     return _git(gate_dir, "config", "--get-all", "remote.origin.url").stdout.splitlines() == [held]
 
 

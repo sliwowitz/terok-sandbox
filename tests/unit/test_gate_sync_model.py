@@ -225,6 +225,29 @@ class TestPendingDeletes:
         gate.sync()
         return upstream, gate
 
+    def test_failed_refresh_cannot_delete_a_returning_branch(self, tmp_path: Path) -> None:
+        """A blocked snapshot move invalidates offline proposals even without an origin switch."""
+        upstream = _make_upstream(tmp_path)
+        for branch in ("feature", "other"):
+            _git(upstream, "branch", branch)
+        gate = _make_gate(tmp_path, upstream)
+        gate.sync()
+        _git(upstream, "branch", "-D", "feature", "other")
+        deletion = next(op for op in gate.sync()["pending"] if op["branch"] == "feature")
+        for branch in ("feature", "other"):
+            _git(upstream, "branch", branch)
+        lock = gate._gate_path / _ATTIC_PREFIX / "other.lock"
+        lock.touch()
+
+        assert gate.sync()["success"] is False
+        assert gate.pending_ops() == []
+        assert gate.apply_pending_ops([deletion])["success"] is False
+        assert "feature" in _heads(gate._gate_path)
+
+        lock.unlink()
+        assert gate.sync()["success"] is True
+        assert gate.pending_ops() == []
+
     def test_squash_merge_cleanup_is_lossless_pending(self, synced: tuple[Path, GitGate]) -> None:
         upstream, gate = synced
         feature_sha = _heads(gate._gate_path)["feature"]
@@ -585,6 +608,33 @@ class TestGateAheadOfUpstream:
         assert op["reason"] == "upstream_rewrite"
         assert op["lossless"] is False
         assert op["gate_only_commits"] == 1
+
+    def test_lost_fast_forward_race_preserves_rewind_proposal(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A push restores the last synced tip after sampling but before the fast-forward."""
+        upstream = _make_upstream(tmp_path)
+        base = _git(upstream, "rev-parse", "HEAD")
+        rewind = _commit(upstream, "file.txt", "v2\n")
+        original = _commit(upstream, "file.txt", "v3\n")
+        gate = _make_gate(tmp_path, upstream)
+        gate.sync()
+        _git(upstream, "reset", "-q", "--hard", rewind)
+        (proposal,) = gate.sync()["pending"]
+        _git(gate._gate_path, "update-ref", "refs/heads/master", base)
+        plan = gate._plan_and_apply_safe_ops
+
+        def push_then_plan(*args: object, **kwargs: object) -> object:
+            _git(gate._gate_path, "update-ref", "refs/heads/master", original)
+            return plan(*args, **kwargs)
+
+        with monkeypatch.context() as race:
+            race.setattr(gate, "_plan_and_apply_safe_ops", push_then_plan)
+            assert gate.sync()["applied"] == []
+
+        assert _heads(gate._gate_path)["master"] == original
+        assert gate.pending_ops() == [proposal]
+        assert gate.sync()["pending"] == [proposal]
 
     @pytest.mark.parametrize("interference", ["agent push", "interruption"])
     def test_alignment_survives_what_follows_the_fast_forward(
@@ -1674,6 +1724,10 @@ class TestUpstreamUrlChanged:
             assert _make_gate(tmp_path, moved).sync()["success"] is False
 
         assert _read_refs(gate._gate_path, _ATTIC_PREFIX) == before
+        # Until the original upstream is fetched again, the unfinished
+        # move hides the proposal but must not lose its provenance.
+        assert gate.pending_ops() == []
+        assert gate.sync()["success"] is True
         (op,) = gate.pending_ops()
         assert op["branch"] == "dev" and op["lossless"] is True
 
