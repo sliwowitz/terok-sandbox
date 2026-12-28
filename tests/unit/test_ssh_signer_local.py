@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from terok_sandbox.vault.context import BrokerContext
 from terok_sandbox.vault.ssh.keypair import generate_keypair
 from terok_sandbox.vault.ssh.manager import SSHManager
 from terok_sandbox.vault.ssh.signer import (
@@ -60,7 +61,10 @@ class TestLocalSigner:
         token = db.create_token("proj", "task", "proj", "ssh")
         if token_gated:
             server = await start_ssh_signer(
-                str(db_path), socket_path=str(sock_path), passphrase="test"
+                str(db_path),
+                socket_path=str(sock_path),
+                broker_context=BrokerContext("proj", "task", "default"),
+                passphrase="test",
             )
         else:
             server = await start_ssh_signer_local(

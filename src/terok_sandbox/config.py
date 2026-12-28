@@ -133,6 +133,13 @@ def _default_services_clearance() -> ClearanceMode:
     return services_clearance()
 
 
+def _default_require_confinement() -> bool:
+    """Resolve ``services.require_confinement``, from the same section as ``services_mode``."""
+    from .config_schema import RawServicesSection
+
+    return _validate_section(RawServicesSection, "services").require_confinement
+
+
 def clearance_verdict_ttl() -> str | None:
     """Read ``clearance.verdict_ttl`` for the clearance hub, as the operator wrote it.
 
@@ -484,6 +491,12 @@ class SandboxConfig:
     rather than a free-function call per site so downstream code can't
     bypass config resolution — no manager without a ``SandboxConfig``,
     every ``SandboxConfig`` carries a resolved mode.
+    """
+
+    require_confinement: bool = field(default_factory=_default_require_confinement)
+    """Whether a supervisor child refuses to start unconfined (``services.require_confinement``).
+
+    Creation writes it to the sidecar; the child reads it there.
     """
 
     clearance: ClearanceMode = field(default_factory=_default_services_clearance)

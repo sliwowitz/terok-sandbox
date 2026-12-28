@@ -8,7 +8,9 @@ one connection handler:
 
 - **Container-facing** (``start_ssh_signer``) — TCP or Unix, guarded by a
   phantom-token handshake so a compromised container can't impersonate
-  another.  Scope is resolved from the token.
+  another: the token must be one issued to the container's own task.
+  Scope is resolved from the token.  A key signs an SSH login or a git
+  signature and nothing else (see ``_signing_purpose``).
 - **Host-local, per-scope** (``start_ssh_signer_local``) — one Unix socket
   per scope at mode 0600.  Scope is fixed at bind time and the UID-gated
   filesystem permissions are the whole access control — host processes
@@ -40,6 +42,7 @@ from cryptography.hazmat.primitives.hashes import SHA256, SHA512
 from cryptography.hazmat.primitives.serialization import load_der_private_key
 from terok_util import sanitize_tty
 
+from ..context import BrokerContext
 from ..store.db import SSHKeyRecord
 
 _logger = logging.getLogger("terok-ssh-agent")
@@ -57,6 +60,19 @@ SSH_AGENT_SIGN_RESPONSE = 14
 # Sign request flag bits
 SSH_AGENT_RSA_SHA2_256 = 0x02
 SSH_AGENT_RSA_SHA2_512 = 0x04
+
+#: Message number of a login request (RFC 4252 section 6), the byte that
+#: follows the session identifier in the data an SSH client asks to sign.
+_SSH_MSG_USERAUTH_REQUEST = 50
+
+#: Public-key login methods: RFC 4252 section 7, and OpenSSH's variant that
+#: appends the server's host key.
+_LOGIN_METHODS = {b"publickey": 0, b"publickey-hostbound-v00@openssh.com": 1}
+
+#: Opening bytes of a file signature (OpenSSH ``PROTOCOL.sshsig``), and the
+#: namespace git writes into the ones it makes for commits and tags.
+_SSHSIG_MAGIC = b"SSHSIG"
+_GIT_NAMESPACE = b"git"
 
 _HANDSHAKE_TIMEOUT = 5.0  # seconds
 _MSG_MAX_LEN = 256 * 1024  # 256 KiB — generous for sign requests
@@ -87,6 +103,15 @@ def _unpack_string(buf: memoryview, offset: int) -> tuple[bytes, int]:
     if end > len(buf):
         raise ValueError(f"String length {slen} exceeds buffer (remaining {len(buf) - start})")
     return bytes(buf[start:end]), end
+
+
+def _unpack_strings(data: bytes, offset: int, count: int) -> tuple[list[bytes], int]:
+    """Unpack *count* consecutive SSH strings, as ``_unpack_string`` does one."""
+    view, strings = memoryview(data), []
+    for _ in range(count):
+        string, offset = _unpack_string(view, offset)
+        strings.append(string)
+    return strings, offset
 
 
 async def _read_msg(reader: asyncio.StreamReader) -> tuple[int, bytes]:
@@ -164,6 +189,47 @@ def _decode_record(record: SSHKeyRecord) -> _ResolvedKey:
 # ---------------------------------------------------------------------------
 # Signing
 # ---------------------------------------------------------------------------
+
+
+def _signing_purpose(data: bytes, key_blob: bytes) -> str | None:
+    """Name what a signature over *data* is for, or ``None`` when it is neither known use.
+
+    An agent signs whatever bytes it is given, so a client that chooses them
+    freely can have the key vouch for anything that takes an SSH signature.
+    Both uses a task has are self-describing: an SSH login names itself and
+    the key it logs in with, a git signature carries git's own namespace.
+    """
+    if data.startswith(_SSHSIG_MAGIC):
+        return "git signature" if _is_git_signature(data) else None
+    return "SSH login" if _is_login_request(data, key_blob) else None
+
+
+def _is_git_signature(data: bytes) -> bool:
+    """Whether *data* is one whole ``SSHSIG`` blob in git's namespace."""
+    try:
+        (namespace, _reserved, _hash, _digest), end = _unpack_strings(data, len(_SSHSIG_MAGIC), 4)
+    except ValueError:
+        return False
+    return namespace == _GIT_NAMESPACE and end == len(data)
+
+
+def _is_login_request(data: bytes, key_blob: bytes) -> bool:
+    """Whether *data* is one whole public-key login request for the key *key_blob*."""
+    try:
+        (_session,), offset = _unpack_strings(data, 0, 1)
+        if data[offset : offset + 1] != bytes([_SSH_MSG_USERAUTH_REQUEST]):
+            return False
+        (_user, service, method), offset = _unpack_strings(data, offset + 1, 3)
+        if service != b"ssh-connection" or method not in _LOGIN_METHODS:
+            return False
+        if data[offset : offset + 1] != b"\x01":  # "has signature": TRUE in signed data
+            return False
+        (_algorithm, key, *_host_key), end = _unpack_strings(
+            data, offset + 1, 2 + _LOGIN_METHODS[method]
+        )
+    except ValueError:
+        return False
+    return key == key_blob and end == len(data)
 
 
 def _sign(key: Ed25519PrivateKey | RSAPrivateKey, data: bytes, flags: int) -> bytes:
@@ -258,7 +324,10 @@ async def _read_handshake(reader: asyncio.StreamReader) -> str | None:
 
 
 async def _resolve_scope_from_token(
-    reader: asyncio.StreamReader, writer: asyncio.StreamWriter, token_db: Any
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    token_db: Any,
+    context: BrokerContext,
 ) -> tuple[str, str] | None:
     """Authenticate the connection and retain its token for per-request revocation checks."""
     peer = _peer_label(writer)
@@ -273,6 +342,9 @@ async def _resolve_scope_from_token(
     if token_info.get("provider") != "ssh":
         _logger.warning("Token provider %r is not 'ssh', rejecting", token_info.get("provider"))
         return None
+    if not context.owns(token_info):
+        _logger.warning("SSH agent token from %s was issued to another task, rejecting", peer)
+        return None
     return token_info["scope"], token
 
 
@@ -284,7 +356,11 @@ async def _serve_agent_session(
     *,
     authorize: Callable[[], bool] | None = None,
 ) -> None:
-    """Run the agent message loop for a connection bound to *scope*."""
+    """Run the agent message loop for a connection bound to *scope*.
+
+    With *authorize* the client is a container: it is asked before every
+    request, and a key signs only for a purpose ``_signing_purpose`` knows.
+    """
     peer = _peer_label(writer)
     if not key_cache.get(scope):
         _logger.warning("No SSH keys assigned to scope %r", scope)
@@ -330,8 +406,23 @@ async def _serve_agent_session(
                         scope,
                     )
                     _write_msg(writer, SSH_AGENT_FAILURE)
+                elif (
+                    purpose := _signing_purpose(sign_data, req_blob)
+                ) is None and authorize is not None:
+                    _logger.warning(
+                        "Sign request from %s (scope %r) is neither an SSH login nor a git "
+                        "signature — refusing",
+                        peer,
+                        scope,
+                    )
+                    _write_msg(writer, SSH_AGENT_FAILURE)
                 else:
-                    _logger.info("Sign request fulfilled for scope %r key %r", scope, match[1])
+                    _logger.info(
+                        "Sign request (%s) fulfilled for scope %r key %r",
+                        purpose or "other data",
+                        scope,
+                        match[1],
+                    )
                     sig_blob = _sign(match[0], sign_data, flags)
                     _write_msg(writer, SSH_AGENT_SIGN_RESPONSE, _pack_string(sig_blob))
 
@@ -346,10 +437,11 @@ async def _handle_container_connection(
     writer: asyncio.StreamWriter,
     token_db: Any,
     key_cache: _DBKeyCache,
+    context: BrokerContext,
 ) -> None:
     """Container-facing connection: handshake → scope → agent session."""
     try:
-        identity = await _resolve_scope_from_token(reader, writer, token_db)
+        identity = await _resolve_scope_from_token(reader, writer, token_db, context)
         if identity is None:
             return
         scope, token = identity
@@ -357,7 +449,7 @@ async def _handle_container_connection(
         def authorized() -> bool:
             """Check the live token before every identity or signature request."""
             grant = token_db.lookup_token(token)
-            return grant is not None and grant.get("provider") == "ssh" and grant["scope"] == scope
+            return grant is not None and grant.get("provider") == "ssh" and context.owns(grant)
 
         await _serve_agent_session(reader, writer, scope, key_cache, authorize=authorized)
     except Exception:
@@ -401,6 +493,7 @@ async def start_ssh_signer(
     port: int | None = None,
     socket_path: str | None = None,
     *,
+    broker_context: BrokerContext,
     passphrase: str | None = None,
 ) -> asyncio.Server:
     """Start the container-facing SSH signer (token-gated).
@@ -410,6 +503,7 @@ async def start_ssh_signer(
         host: Bind address for TCP (typically ``"127.0.0.1"``).
         port: TCP port to listen on.
         socket_path: Unix socket path to listen on.
+        broker_context: The container's task; a token issued to another one is refused.
         passphrase: Pre-resolved SQLCipher passphrase.  Confined supervisor
             children supply it after resolving the operator policy before
             Landlock is installed.
@@ -427,7 +521,7 @@ async def start_ssh_signer(
 
     async def _on_connect(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         """Handle an incoming SSH agent connection (token-gated)."""
-        await _handle_container_connection(reader, writer, token_db, key_cache)
+        await _handle_container_connection(reader, writer, token_db, key_cache, broker_context)
 
     if socket_path:
         server = await _bind_hardened_unix(socket_path, _on_connect)

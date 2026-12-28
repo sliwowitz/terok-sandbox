@@ -379,6 +379,17 @@ class RawServicesSection(BaseModel):
         ),
     )
 
+    require_confinement: bool = Field(
+        default=False,
+        description=(
+            "Refuse to start a task's vault, signer, gate and clearance hub when the"
+            " kernel cannot confine each to its own files (Landlock, complete from"
+            " Linux 6.2).  By default they start and the supervisor log says so."
+            "  Applies to containers created afterwards.  A debug launch is not confined"
+            " in either case"
+        ),
+    )
+
     @field_validator("clearance", mode="before")
     @classmethod
     def _known_clearance(cls, value: Any) -> Any:

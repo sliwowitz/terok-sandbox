@@ -173,7 +173,8 @@ All processes in the container share that authority: one task, one credential
 set, for **both OAuth and API keys**. A live token for another task or set is
 rejected, even if it exists in the vault. Shared OAuth markers identify only
 a provider; they require a live grant for this container's exact context and
-provider, and never fall back to the `default` set.
+provider, and never fall back to the `default` set. A marker is public text, so
+the vault takes it on its Unix socket only, never over TCP.
 
 Revoking the task's token rows denies new HTTP requests immediately. Active
 HTTP streams and WebSocket forwarding are cancelled at the next authorization

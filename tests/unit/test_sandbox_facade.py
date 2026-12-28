@@ -1664,6 +1664,19 @@ def _launch_sidecar(cfg: SandboxConfig, tmp_path: Path) -> Path:
     return path
 
 
+@pytest.mark.parametrize("required", [False, True])
+def test_required_confinement_travels_from_config_to_the_sidecar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, required: bool
+) -> None:
+    """A supervisor child cannot read config.yml, so creation writes the setting down for it."""
+    config = tmp_path / "config.yml"
+    config.write_text(f"services:\n  require_confinement: {str(required).lower()}\n")
+    monkeypatch.setenv("TEROK_CONFIG_FILE", str(config))
+    sidecar = load_sidecar(_launch_sidecar(_tcp_cfg(tmp_path, "prompt"), tmp_path))
+    assert sidecar is not None
+    assert sidecar.require_confinement is required
+
+
 class TestClearanceRefresh:
     """``clearance_refresh`` — what a restart calls before ``podman start``.
 

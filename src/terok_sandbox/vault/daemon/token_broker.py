@@ -29,11 +29,15 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import errno
+import ipaddress
 import json
 import logging
 import socket
 import time
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
+from enum import IntEnum
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urljoin, urlparse
@@ -232,12 +236,18 @@ class _TokenDB:
         ).fetchone()
         return json.loads(row[0]) if row else None
 
-    def authorize(self, token: str, context: BrokerContext) -> dict | None:
-        """Resolve a live task grant without allowing the request to select another set."""
+    def authorize(
+        self, token: str, context: BrokerContext, *, accept_markers: bool = False
+    ) -> dict | None:
+        """Resolve a live task grant without allowing the request to select another set.
+
+        A shared marker is public text.  *accept_markers* is for a transport that
+        only this container reaches, so that the marker need not prove who asks.
+        """
         grant = self.lookup_token(token)
         if grant is not None:
             return grant if context.matches(grant) else None
-        provider = _marker_provider(token)
+        provider = _marker_provider(token) if accept_markers else None
         if provider is None:
             return None
         row = self._conn.execute(
@@ -301,6 +311,8 @@ class _TokenDB:
 _KEY_ROUTES = web.AppKey("routes", _RouteTable)
 _KEY_TOKEN_DB = web.AppKey("token_db", _TokenDB)
 _KEY_CONTEXT = web.AppKey("broker_context", BrokerContext)
+#: Whether the transport is private to the container, so that a marker is enough.
+_KEY_ACCEPT_MARKERS = web.AppKey("accept_markers", bool)
 #: Directory for the cross-supervisor refresh ``flock`` files.  Seeded
 #: from the ambient runtime dir in ``_build_app`` (standalone callers)
 #: and overridden by ``VaultProxy.start`` with the lock dir resolved
@@ -345,6 +357,13 @@ def _extract_phantom_token(request: web.Request) -> str | None:
             return parts[1] if len(parts) > 1 else None
         return value
     return None
+
+
+def _authorize(request: web.Request, token: str) -> dict | None:
+    """The live grant that *token* names for this container, under the app's rule for markers."""
+    return request.app[_KEY_TOKEN_DB].authorize(
+        token, request.app[_KEY_CONTEXT], accept_markers=request.app[_KEY_ACCEPT_MARKERS]
+    )
 
 
 def _marker_provider(token: str) -> str | None:
@@ -436,6 +455,7 @@ async def _proxy_websocket(
     upstream_url: str,
     headers: dict[str, str],
     provider: str,
+    audit: Callable[..., Awaitable[None]],
 ) -> web.StreamResponse:
     """Bridge a client websocket to the upstream websocket with auth injection.
 
@@ -471,11 +491,13 @@ async def _proxy_websocket(
             )
             await client_ws.prepare(request)
 
-            tasks = {
-                asyncio.create_task(_pump_websocket_frames(client_ws, upstream_ws)),
-                asyncio.create_task(_pump_websocket_frames(upstream_ws, client_ws)),
-            }
+            tasks: set[asyncio.Task[None]] = set()
             try:
+                await audit(status=101, outcome="websocket_open")
+                tasks = {
+                    asyncio.create_task(_pump_websocket_frames(client_ws, upstream_ws)),
+                    asyncio.create_task(_pump_websocket_frames(upstream_ws, client_ws)),
+                }
                 done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
                 for task in done:
                     task.result()
@@ -483,7 +505,10 @@ async def _proxy_websocket(
                 for task in tasks:
                     if not task.done():
                         task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
+                # A revoked grant or a lost client cancels this teardown more than
+                # once; the shield lets the closing line land all the same.
+                closing = asyncio.shield(audit(status=101, outcome="websocket_closed"))
+                await asyncio.gather(*tasks, closing, return_exceptions=True)
             if not client_ws.closed:
                 await client_ws.close(code=upstream_ws.close_code or _WEBSOCKET_NORMAL_CLOSURE)
             return client_ws
@@ -493,7 +518,8 @@ async def _proxy_websocket(
             if not client_ws.closed:
                 await client_ws.close(code=_WEBSOCKET_INTERNAL_ERROR)
             return client_ws
-        _, cause = _classify_upstream_failure(exc)
+        tag, cause = _classify_upstream_failure(exc)
+        await audit(status=502, outcome=f"upstream_error{tag}")
         return web.Response(status=502, text=f"Upstream websocket failed{cause}")
 
 
@@ -520,6 +546,7 @@ _UPSTREAM_FAILURE_CLASSES: tuple[tuple[type[BaseException], str, str], ...] = (
 #: Connect-class causes named by errno — the classes an operator acts on
 #: differently, without the address detail ``strerror`` would leak.
 _CONNECT_ERRNO_CAUSES: dict[int | None, str] = {
+    errno.EACCES: ": address not permitted",
     errno.ECONNREFUSED: ": connection refused",
     errno.EHOSTUNREACH: ": host unreachable",
     errno.ENETUNREACH: ": network unreachable",
@@ -566,9 +593,9 @@ async def _audit_request(
     ``token_info`` may be ``None`` for early-return paths (missing or
     invalid phantom) — the caller-supplied label fields are then empty.
     The audit writer's own ``write`` is the soft-fail boundary; this
-    helper just shapes the entry.  WebSocket sessions are deliberately
-    not audited in v1: the proxy hands off to a separate streaming loop
-    whose lifetime doesn't fit a single request line.
+    helper just shapes the entry.  A WebSocket session has no single
+    status or duration, so it writes two lines: one as it opens, one as it
+    closes.
     """
     audit = request.app.get(_KEY_AUDIT)
     if audit is None:
@@ -653,9 +680,45 @@ async def _stream_upstream(
     return resp
 
 
+class _Reach(IntEnum):
+    """How far inside the host's own network an address lies, outermost first."""
+
+    PUBLIC = 0
+    PRIVATE = 1
+    HOST = 2
+
+    @classmethod
+    def of(cls, address: str) -> _Reach:
+        """Classify *address*; loopback and link-local (cloud metadata) belong to the host."""
+        ip = ipaddress.ip_address(address)
+        ip = getattr(ip, "ipv4_mapped", None) or ip
+        if ip.is_global:
+            return cls.PUBLIC
+        if ip.is_loopback or ip.is_link_local or ip.is_unspecified:
+            return cls.HOST
+        return cls.PRIVATE
+
+    @classmethod
+    async def of_host(cls, host: str) -> _Reach:
+        """Classify *host* by the innermost address it resolves to."""
+        found = await asyncio.get_running_loop().getaddrinfo(host, None, type=socket.SOCK_STREAM)
+        return max(cls.of(str(address[0])) for *_, address in found)
+
+
+def _socket_within(reach: _Reach, addr_info: tuple[Any, ...]) -> socket.socket:
+    """Open the socket for one resolved address, unless it lies further inside than *reach*.
+
+    aiohttp calls this for every address it is about to connect to, on every
+    hop, so a name that resolves inwards is refused like a literal address.
+    """
+    family, kind, proto, _, address = addr_info
+    if _Reach.of(address[0]) > reach:
+        raise PermissionError(errno.EACCES, "redirect leads further inside than its provider")
+    return socket.socket(family, kind, proto)
+
+
 async def _resolve_redirect(
     request: web.Request,
-    session: ClientSession,
     location: str,
     base_url: str,
     *,
@@ -668,24 +731,33 @@ async def _resolve_redirect(
     withholding the real provider token keeps it from leaking off the provider's
     own origin — the same rule curl and browsers apply on a cross-origin redirect.
     aiohttp chases any further hops, bounded by its default redirect cap.
+
+    The broker connects from the host, where addresses the container cannot
+    reach are open, and the provider's answer picks the target.  So no hop may
+    lead further inside than the provider itself: from a public provider only
+    to public addresses, from one on the LAN also to the LAN, never to the
+    host's loopback or link-local addresses unless the provider is there too.
+    The session is the redirect's own, because its connector enforces that.
     """
+    within = partial(_socket_within, await _Reach.of_host(urlparse(base_url).hostname or ""))
     target = urljoin(base_url, location)
     follow_headers = {
         name: request.headers[name]
         for name in ("accept", "accept-encoding", "user-agent")
         if name in request.headers
     }
-    async with session.get(
-        target,
-        headers=follow_headers,
-        allow_redirects=True,
+    async with (
         # Stream the redirect target undecoded, like the primary path, and forward the
         # client's Accept-Encoding verbatim — skip_auto_headers stops aiohttp injecting
         # its own default when the client sent none.
-        auto_decompress=False,
-        skip_auto_headers=("Accept-Encoding",),
-        timeout=ClientTimeout(connect=10, sock_read=_UPSTREAM_READ_TIMEOUT),
-    ) as final:
+        ClientSession(
+            connector=TCPConnector(socket_factory=within),
+            auto_decompress=False,
+            skip_auto_headers=("Accept-Encoding",),
+            timeout=ClientTimeout(connect=10, sock_read=_UPSTREAM_READ_TIMEOUT),
+        ) as session,
+        session.get(target, headers=follow_headers, allow_redirects=True) as final,
+    ):
         return await _stream_upstream(request, final, token_info=token_info, started_at=started_at)
 
 
@@ -703,10 +775,7 @@ async def _handle_request(request: web.Request) -> web.StreamResponse:
             done, _ = await asyncio.wait({task}, timeout=_AUTHORIZATION_POLL_INTERVAL)
             if done:
                 break
-            if (
-                token is None
-                or request.app[_KEY_TOKEN_DB].authorize(token, request.app[_KEY_CONTEXT]) is None
-            ):
+            if token is None or _authorize(request, token) is None:
                 task.cancel()
                 if request.transport is not None:
                     request.transport.close()
@@ -731,11 +800,14 @@ async def _forward_request(request: web.Request) -> web.StreamResponse:
         await _audit_request(request, None, 401, "missing_token", started_at)
         return web.Response(status=401, text="Missing authentication")
 
-    token_info = token_db.authorize(phantom, request.app[_KEY_CONTEXT])
+    token_info = _authorize(request, phantom)
     if token_info is None:
-        _logger.warning("%s %s -> 401 Invalid token", request.method, request.path)
+        reason = "Invalid token"
+        if _marker_provider(phantom) and not request.app[_KEY_ACCEPT_MARKERS]:
+            reason = "The login file of this task holds no token of its own; recreate the task"
+        _logger.warning("%s %s -> 401 %s", request.method, request.path, reason)
         await _audit_request(request, None, 401, "invalid_token", started_at)
-        return web.Response(status=401, text="Invalid token")
+        return web.Response(status=401, text=reason)
 
     # 2. Route by token's provider
     provider = token_info["provider"]
@@ -771,16 +843,13 @@ async def _forward_request(request: web.Request) -> web.StreamResponse:
     upstream_url = _build_upstream_url(upstream_base, rest, request.query_string)
     session: ClientSession = request.app[_KEY_PROXY_CLIENT]
     if request.headers.get("Upgrade", "").lower() == "websocket":
-        # WebSocket sessions deliberately bypass the audit log in v1 — the
-        # streaming loop has no single status / duration we can record
-        # inside one JSONL line.  Per-frame audit is unbounded; an open /
-        # close pair is the natural follow-up.
         return await _proxy_websocket(
             request,
             session=session,
             upstream_url=upstream_url,
             headers=headers,
             provider=provider,
+            audit=partial(_audit_request, request, token_info, started_at=started_at),
         )
 
     return await _forward_http(
@@ -891,7 +960,6 @@ async def _forward_http(
                 if location and _is_followable_redirect(upstream.status, request.method):
                     return await _resolve_redirect(
                         request,
-                        session,
                         location,
                         str(upstream.url),
                         token_info=token_info,
@@ -1097,6 +1165,7 @@ def _build_app(
     *,
     broker_context: BrokerContext,
     passphrase: str | None = None,
+    accept_markers: bool = False,
 ) -> web.Application:
     """Construct the aiohttp application.
 
@@ -1104,6 +1173,9 @@ def _build_app(
     one JSONL line at this path.  ``None`` disables auditing (used by
     smoke tests that don't care about the side-channel); production
     callers point at [`credential_audit_log_path`][terok_sandbox.vault.daemon.audit.credential_audit_log_path].
+
+    *accept_markers* — whether a shared OAuth marker stands for the
+    container's grant; only for a transport that nobody else reaches.
     """
     # auto_decompress=False keeps request bodies as opaque bytes too: the broker
     # forwards them with their Content-Encoding, so the agent's codec (zstd) never
@@ -1116,6 +1188,7 @@ def _build_app(
     app[_KEY_ROUTES] = _RouteTable(routes_path)
     app[_KEY_TOKEN_DB] = _TokenDB(db_path, passphrase=passphrase)
     app[_KEY_CONTEXT] = broker_context
+    app[_KEY_ACCEPT_MARKERS] = accept_markers
     # Default refresh-lock dir for standalone callers; VaultProxy.start
     # overrides this with the dir resolved from its injected runtime_dir.
     app[_KEY_LOCK_DIR] = _ambient_lock_dir()
@@ -1265,6 +1338,7 @@ class VaultProxy:
             audit_path=self._audit_path,
             passphrase=self._passphrase,
             broker_context=self._broker_context,
+            accept_markers=isinstance(self._bind, UnixBind),
         )
         self._refresh_lock_dir = self._compute_refresh_lock_dir()
         # The refresh loop reads the lock dir off the app, so pin the

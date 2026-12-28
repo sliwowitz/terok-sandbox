@@ -99,6 +99,10 @@ def _doctor_patches(
             "terok_sandbox.doctor.make_recovery_acknowledged_check",
             return_value=benign_recovery_check,
         ),
+        patch(
+            "terok_sandbox.doctor.make_service_confinement_check",
+            return_value=_make_check(label="Service confinement", severity="ok", host_side=True),
+        ),
         # Neutralise the orphan-supervisor sweep the same way: its real
         # evaluate shells out to ``podman ps``, which would trip the
         # "host-side checks don't touch subprocess" assertions on a runner

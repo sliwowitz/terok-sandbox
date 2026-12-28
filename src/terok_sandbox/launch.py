@@ -615,6 +615,9 @@ def write_sidecar(
         # a debugger can attach.  Absent (the default) means fully hardened.
         payload["allow_debugger"] = True
 
+    if cfg.require_confinement:
+        payload["require_confinement"] = True
+
     # The payload can carry a live gate_token.  ``store_sidecar`` writes it
     # 0600 from the first byte (tightening a file an older writer left
     # looser), swaps it in atomically, and refuses a symlink pre-planted at

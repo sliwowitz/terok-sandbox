@@ -160,6 +160,9 @@ class SidecarConfig:
     """Debug mode — the children leave themselves ptrace-able instead of
     clearing the dumpable flag, so a debugger can attach.  ``False`` (fully
     hardened) unless the launch path opted the task in."""
+    require_confinement: bool = False
+    """Whether a child exits instead of serving when Landlock cannot confine it
+    completely (``services.require_confinement``)."""
     clearance: ClearanceMode = "prompt"
     """Who is asked about a connection the shield refused (``services.clearance``).
 
@@ -392,6 +395,7 @@ def _build_config(raw: dict, sidecar_path: Path) -> SidecarConfig:
         gate_token=str(raw["gate_token"]) if raw.get("gate_token") else None,
         dossier_path=_optional_absolute_path(raw, "dossier_path", sidecar_path),
         allow_debugger=_optional_bool(raw, "allow_debugger"),
+        require_confinement=_optional_bool(raw, "require_confinement"),
         clearance=_lenient_clearance(raw, sidecar_path),
         clearance_verdict_ttl=_lenient_verdict_ttl(raw, sidecar_path),
         wayland=WaylandSession.from_payload(raw.get("wayland")),

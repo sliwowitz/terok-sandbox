@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from terok_sandbox.vault.context import BrokerContext
 from terok_sandbox.vault.ssh.keypair import generate_keypair
 from terok_sandbox.vault.ssh.signer import (
     SSH_AGENT_FAILURE,
@@ -26,10 +27,15 @@ from terok_sandbox.vault.ssh.signer import (
     SSH_AGENTC_SIGN_REQUEST,
     _pack_string,
     _sign,
+    _signing_purpose,
     _unpack_string,
     start_ssh_signer,
 )
 from terok_sandbox.vault.store.db import CredentialDB
+from tests.ssh_data import file_signature, login_request
+
+_TASK = BrokerContext("proj", "task-1", "default")
+"""The task the seeded tokens belong to; its credential set is not the SSH grant's."""
 
 # ── Fixtures ────────────────────────────────────────────────────────────
 
@@ -197,7 +203,7 @@ class TestResolveScopeFromToken:
         reader.feed_eof()
         writer = _FakeWriter()
         token_db = object()  # unused on this branch
-        assert await _resolve_scope_from_token(reader, writer, token_db) is None
+        assert await _resolve_scope_from_token(reader, writer, token_db, _TASK) is None
 
 
 class TestPeerLabel:
@@ -409,7 +415,11 @@ class TestConnectionHandlerCleanup:
             mock.patch.object(sig, "_serve_agent_session", side_effect=RuntimeError("boom")),
         ):
             await sig._handle_container_connection(
-                reader, writer, token_db=mock.MagicMock(), key_cache=mock.MagicMock()
+                reader,
+                writer,
+                token_db=mock.MagicMock(),
+                key_cache=mock.MagicMock(),
+                context=_TASK,
             )
         writer.close.assert_called_once()
 
@@ -640,7 +650,7 @@ class TestSSHSignerRoundTrip:
     async def test_identity_listing(self, signer_env) -> None:
         """REQUEST_IDENTITIES returns the scope's public key."""
         db_path, token, pub_blob = signer_env
-        server = await start_ssh_signer(db_path, host="127.0.0.1", port=0)
+        server = await start_ssh_signer(db_path, host="127.0.0.1", port=0, broker_context=_TASK)
         port = server.sockets[0].getsockname()[1]
         try:
             reader, writer = await asyncio.open_connection("127.0.0.1", port)
@@ -666,13 +676,17 @@ class TestSSHSignerRoundTrip:
     async def test_sign_request(self, signer_env) -> None:
         """SIGN_REQUEST returns a valid ed25519 signature blob."""
         db_path, token, pub_blob = signer_env
-        server = await start_ssh_signer(db_path, host="127.0.0.1", port=0)
+        server = await start_ssh_signer(db_path, host="127.0.0.1", port=0, broker_context=_TASK)
         port = server.sockets[0].getsockname()[1]
         try:
             reader, writer = await asyncio.open_connection("127.0.0.1", port)
             writer.write(_build_handshake(token))
 
-            sign_payload = _pack_string(pub_blob) + _pack_string(b"data") + struct.pack(">I", 0)
+            sign_payload = (
+                _pack_string(pub_blob)
+                + _pack_string(login_request(pub_blob))
+                + struct.pack(">I", 0)
+            )
             writer.write(_build_msg(SSH_AGENTC_SIGN_REQUEST, sign_payload))
             await writer.drain()
 
@@ -699,7 +713,9 @@ class TestSSHSignerRoundTrip:
         token = db.create_token("proj", "task-1", "proj", "ssh")
         db.close()
 
-        server = await start_ssh_signer(str(db_path), host="127.0.0.1", port=0)
+        server = await start_ssh_signer(
+            str(db_path), host="127.0.0.1", port=0, broker_context=_TASK
+        )
         port = server.sockets[0].getsockname()[1]
         try:
             reader, writer = await asyncio.open_connection("127.0.0.1", port)
@@ -730,7 +746,7 @@ class TestSSHSignerRoundTrip:
     async def test_invalid_token_closes_connection(self, signer_env) -> None:
         """Invalid token closes the connection without response."""
         db_path, _token, _pub_blob = signer_env
-        server = await start_ssh_signer(db_path, host="127.0.0.1", port=0)
+        server = await start_ssh_signer(db_path, host="127.0.0.1", port=0, broker_context=_TASK)
         port = server.sockets[0].getsockname()[1]
         try:
             reader, writer = await asyncio.open_connection("127.0.0.1", port)
@@ -755,7 +771,9 @@ class TestSSHSignerRoundTrip:
         api_token = db.create_token("proj", "task-1", "default", "claude")
         db.close()
 
-        server = await start_ssh_signer(str(db_path), host="127.0.0.1", port=0)
+        server = await start_ssh_signer(
+            str(db_path), host="127.0.0.1", port=0, broker_context=_TASK
+        )
         port = server.sockets[0].getsockname()[1]
         try:
             reader, writer = await asyncio.open_connection("127.0.0.1", port)
@@ -775,7 +793,7 @@ class TestSSHSignerRoundTrip:
     async def test_unknown_message_returns_failure(self, signer_env) -> None:
         """Unknown message type returns SSH_AGENT_FAILURE."""
         db_path, token, _pub_blob = signer_env
-        server = await start_ssh_signer(db_path, host="127.0.0.1", port=0)
+        server = await start_ssh_signer(db_path, host="127.0.0.1", port=0, broker_context=_TASK)
         port = server.sockets[0].getsockname()[1]
         try:
             reader, writer = await asyncio.open_connection("127.0.0.1", port)
@@ -795,14 +813,18 @@ class TestSSHSignerRoundTrip:
     async def test_sign_wrong_key_returns_failure(self, signer_env) -> None:
         """Sign request for an unknown key blob returns SSH_AGENT_FAILURE."""
         db_path, token, _pub_blob = signer_env
-        server = await start_ssh_signer(db_path, host="127.0.0.1", port=0)
+        server = await start_ssh_signer(db_path, host="127.0.0.1", port=0, broker_context=_TASK)
         port = server.sockets[0].getsockname()[1]
         try:
             reader, writer = await asyncio.open_connection("127.0.0.1", port)
             writer.write(_build_handshake(token))
 
             fake_blob = b"\x00" * 32
-            sign_payload = _pack_string(fake_blob) + _pack_string(b"data") + struct.pack(">I", 0)
+            sign_payload = (
+                _pack_string(fake_blob)
+                + _pack_string(login_request(fake_blob))
+                + struct.pack(">I", 0)
+            )
             writer.write(_build_msg(SSH_AGENTC_SIGN_REQUEST, sign_payload))
             await writer.drain()
 
@@ -822,7 +844,12 @@ class TestSSHSignerRoundTrip:
         token = db.create_token("ghost", "task-1", "ghost", "ssh")
         db.close()
 
-        server = await start_ssh_signer(str(db_path), host="127.0.0.1", port=0)
+        server = await start_ssh_signer(
+            str(db_path),
+            host="127.0.0.1",
+            port=0,
+            broker_context=BrokerContext("ghost", "task-1", "default"),
+        )
         port = server.sockets[0].getsockname()[1]
         try:
             reader, writer = await asyncio.open_connection("127.0.0.1", port)
@@ -841,6 +868,95 @@ class TestSSHSignerRoundTrip:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "context",
+    [BrokerContext("proj", "task-2", "default"), BrokerContext("other", "task-1", "default")],
+    ids=["another task", "another project"],
+)
+async def test_a_token_opens_the_signer_of_its_own_task_only(signer_env, tmp_path, context):
+    """A valid token presented to another container's signer gets no answer."""
+    db_path, token, _pub_blob = signer_env
+    socket_path = tmp_path / "signer.sock"
+    server = await start_ssh_signer(db_path, socket_path=socket_path, broker_context=context)
+    try:
+        reader, writer = await asyncio.open_unix_connection(socket_path)
+        writer.write(_build_handshake(token) + _build_msg(SSH_AGENTC_REQUEST_IDENTITIES))
+        await writer.drain()
+        assert await asyncio.wait_for(reader.read(), _READ_TIMEOUT) == b""
+        writer.close()
+        await writer.wait_closed()
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_a_container_gets_login_and_git_signatures_only(signer_env, tmp_path):
+    """The key answers for the two uses a task has, and the session survives a refusal."""
+    db_path, token, pub_blob = signer_env
+    socket_path = tmp_path / "signer.sock"
+    server = await start_ssh_signer(db_path, socket_path=socket_path, broker_context=_TASK)
+    try:
+        reader, writer = await asyncio.open_unix_connection(socket_path)
+        writer.write(_build_handshake(token))
+        answers = []
+        for data in (
+            b"data",
+            login_request(pub_blob),
+            file_signature(b"file"),
+            file_signature(b"git"),
+        ):
+            request = _pack_string(pub_blob) + _pack_string(data) + struct.pack(">I", 0)
+            writer.write(_build_msg(SSH_AGENTC_SIGN_REQUEST, request))
+            await writer.drain()
+            answers.append((await _read_response(reader))[0])
+        assert answers == [SSH_AGENT_FAILURE, SSH_AGENT_SIGN_RESPONSE] * 2
+        writer.close()
+        await writer.wait_closed()
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+_BLOB = b"key-blob"
+_HOST_BOUND = b"publickey-hostbound-v00@openssh.com"
+
+
+@pytest.mark.parametrize(
+    ("data", "purpose"),
+    [
+        (login_request(_BLOB), "SSH login"),
+        (login_request(_BLOB, method=_HOST_BOUND, host_key=b"host"), "SSH login"),
+        (file_signature(b"git"), "git signature"),
+        (b"", None),
+        (b"data", None),
+        (login_request(b"another key"), None),
+        (login_request(_BLOB, service=b"ssh-userauth"), None),
+        (login_request(_BLOB, method=b"hostbased"), None),
+        (login_request(_BLOB, method=_HOST_BOUND), None),
+        (login_request(_BLOB) + b"tail", None),
+        (login_request(_BLOB)[:-1], None),
+        (
+            login_request(_BLOB).replace(
+                b"\x01" + _pack_string(b"ssh-ed25519"), b"\x00" + _pack_string(b"ssh-ed25519")
+            ),
+            None,
+        ),
+        (
+            login_request(_BLOB).replace(b"session-id" + bytes([50]), b"session-id" + bytes([51])),
+            None,
+        ),
+        (file_signature(b"file"), None),
+        (file_signature(b"git") + b"tail", None),
+        (b"SSHSIG", None),
+    ],
+)
+def test_signing_purpose_reads_the_whole_request(data: bytes, purpose: str | None) -> None:
+    """Only a complete login for this very key, or a complete git signature, has a purpose."""
+    assert _signing_purpose(data, _BLOB) == purpose
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["revoke_token", "unassign_key", "delete_key", "replace_key"])
 async def test_established_session_rechecks_every_signature(signer_env, tmp_path, change):
     """A connection's initial key list and token never become permanent signing authority."""
@@ -848,11 +964,13 @@ async def test_established_session_rechecks_every_signature(signer_env, tmp_path
 
     db_path, token, pub_blob = signer_env
     socket_path = tmp_path / "signer.sock"
-    server = await start_ssh_signer(db_path, socket_path=socket_path)
+    server = await start_ssh_signer(db_path, socket_path=socket_path, broker_context=_TASK)
     try:
         reader, writer = await asyncio.open_unix_connection(socket_path)
         writer.write(_build_handshake(token))
-        signature = _pack_string(pub_blob) + _pack_string(b"data") + struct.pack(">I", 0)
+        signature = (
+            _pack_string(pub_blob) + _pack_string(login_request(pub_blob)) + struct.pack(">I", 0)
+        )
         writer.write(_build_msg(SSH_AGENTC_SIGN_REQUEST, signature))
         await writer.drain()
         assert (await _read_response(reader))[0] == SSH_AGENT_SIGN_RESPONSE
@@ -870,7 +988,11 @@ async def test_established_session_rechecks_every_signature(signer_env, tmp_path
         await writer.drain()
         assert (await _read_response(reader))[0] == SSH_AGENT_FAILURE
         if change == "replace_key":
-            signature = _pack_string(replacement) + _pack_string(b"data") + struct.pack(">I", 0)
+            signature = (
+                _pack_string(replacement)
+                + _pack_string(login_request(replacement))
+                + struct.pack(">I", 0)
+            )
             writer.write(_build_msg(SSH_AGENTC_SIGN_REQUEST, signature))
             await writer.drain()
             assert (await _read_response(reader))[0] == SSH_AGENT_SIGN_RESPONSE

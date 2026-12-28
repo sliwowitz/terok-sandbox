@@ -24,8 +24,12 @@ method and path, the outcome, and the duration.  Request and response
 **bodies are never logged** — the vault is a transparent proxy and the
 audit log is forensic context, not packet capture.
 
-The file is shared across every container the vault has served.
-Fields: `ts`, `scope`, `subject`, `credential_set`, `provider`,
+A WebSocket session writes two lines, `websocket_open` and
+`websocket_closed`, both with status 101; what passes in between is not
+logged.
+
+The file is shared across every container: each one's vault proxy appends
+to it.  Fields: `ts`, `scope`, `subject`, `credential_set`, `provider`,
 `method`, `path`, `status`, `outcome`, `duration_ms`.
 
 ### Shield block audit
@@ -101,11 +105,3 @@ WantedBy=timers.target
 systemctl --user daemon-reload
 systemctl --user enable --now terok-sandbox-logrotate.timer
 ```
-
-!!! note "Vault auditing in the supervisor model"
-    The credential-use audit log is written by the vault proxy when an
-    `audit_path` is configured.  In the per-container supervisor model
-    the vault proxy does not currently enable auditing; the log is
-    populated by standalone / CLI usage of the vault.  If you run
-    terok-sandbox's vault in standalone mode and want the audit log,
-    pass the path explicitly or set it up as shown above.

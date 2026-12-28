@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -22,6 +23,7 @@ from terok_sandbox.doctor import (
     _make_token_broker_check,
     _make_vault_unlocked_check,
     make_kernel_keyring_quota_check,
+    make_service_confinement_check,
     sandbox_doctor_checks,
 )
 from terok_sandbox.supervisor.sidecar import load_sidecar, store_sidecar, wired_services
@@ -505,3 +507,40 @@ class TestSandboxDoctorChecks:
         )
         for check in checks:
             assert isinstance(check, DoctorCheck)
+
+
+class TestServiceConfinementCheck:
+    """The host check says what a supervisor child will get from this kernel."""
+
+    @pytest.mark.parametrize(
+        ("returncode", "required", "severity"),
+        [(0, False, "ok"), (0, True, "ok"), (1, False, "warn"), (1, True, "error")],
+    )
+    def test_severity_follows_the_kernel_and_the_setting(
+        self, monkeypatch: pytest.MonkeyPatch, returncode: int, required: bool, severity: str
+    ) -> None:
+        monkeypatch.setattr(
+            _doctor.subprocess,
+            "run",
+            lambda argv, **_kw: subprocess.CompletedProcess(argv, returncode, "the reason\n", ""),
+        )
+        check = make_service_confinement_check(SandboxConfig(require_confinement=required))
+        verdict = check.evaluate(0, "", "")
+        assert verdict.severity == severity
+        assert "the reason" in verdict.detail
+
+    def test_a_failed_probe_is_no_all_clear(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def _timeout(argv: list[str], **_kw: object) -> None:
+            raise subprocess.TimeoutExpired(argv, 5)
+
+        monkeypatch.setattr(_doctor.subprocess, "run", _timeout)
+        assert (
+            make_service_confinement_check(SandboxConfig()).evaluate(0, "", "").severity == "warn"
+        )
+
+    def test_the_probe_reports_without_confining_the_caller(self, tmp_path: Path) -> None:
+        """The real probe runs in a process of its own: this one can still write."""
+        verdict = make_service_confinement_check(SandboxConfig()).evaluate(0, "", "")
+        assert verdict.severity in {"ok", "warn"}
+        assert "gave no answer" not in verdict.detail
+        (tmp_path / "still-writable").write_text("")
