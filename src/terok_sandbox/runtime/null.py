@@ -118,6 +118,10 @@ class NullContainer:
             raise RuntimeInspectionError(f"Container fixture {self.name!r} has no ID")
         return ContainerInspection(self.id, self.state, self.image, self.env, tuple(self.mounts))
 
+    def removing_id(self) -> str | None:
+        """Report a pending removal only for a fixture in the removing state."""
+        return self.id if self.state == "removing" else None
+
     @property
     def state(self) -> str | None:
         """Return the fixture state, or ``None`` when unset."""

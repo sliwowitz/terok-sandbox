@@ -104,6 +104,9 @@ class ContainerRemoveResult:
     error: str | None = None
     """Human-readable reason when *removed* is ``False``."""
 
+    timed_out: bool = False
+    """The removal deadline interrupted the operation, possibly after storage teardown."""
+
 
 # ── Handle protocols ──────────────────────────────────────────────────────
 
@@ -125,6 +128,14 @@ class Container(Protocol):
         Unlike best-effort display properties, failures and malformed metadata
         raise [`RuntimeInspectionError`][terok_sandbox.RuntimeInspectionError].
         A snapshot records one observation, not a lease on the container's lifetime.
+        """
+        ...
+
+    def removing_id(self) -> str | None:
+        """Return the full ID only for a confirmed removal under this exact name.
+
+        A missing layer can prevent inspection during removal. A negative
+        result here does not establish absence or permit replacement.
         """
         ...
 

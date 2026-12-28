@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, NoReturn
 
-from terok_util import require_host_tool, sanitize_log_text
+from terok_util import require_host_tool, sanitize_log_text, sanitize_tty
 
 from .._util import log_debug, log_warning
 from ._capture import run_captured
@@ -289,6 +289,34 @@ class PodmanContainer:
         except (KeyError, TypeError, ValueError) as exc:
             raise RuntimeInspectionError(f"Invalid inspection of container {self.name!r}") from exc
         return ContainerInspection(identity, state, image, env, mounts)
+
+    def removing_id(self) -> str | None:
+        """Identify interrupted removal without opening the container's writable layer."""
+        try:
+            listing = subprocess.run(  # nosec B603 B607 - trusted executable and fixed options
+                [
+                    "podman",
+                    "ps",
+                    "-a",
+                    "--no-trunc",
+                    "--filter",
+                    f"name=^{re.escape(self.name)}$",
+                    "--format",
+                    "json",
+                ],
+                executable=require_host_tool("podman"),
+                capture_output=True,
+                text=True,
+                timeout=_PROBE_TIMEOUT,
+            )
+            listing.check_returncode()
+            match json.loads(listing.stdout):
+                case [{"Names": [name], "Id": str(identity), "State": "removing"}]:
+                    if name == self.name and re.fullmatch(r"[0-9a-f]{64}", identity):
+                        return identity
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return None
+        return None
 
     @property
     def state(self) -> str | None:
@@ -914,7 +942,10 @@ def _inspect_record(kind: str, ref: str) -> dict | None:
             present.check_returncode()
             result.check_returncode()
     except (OSError, subprocess.SubprocessError) as exc:
-        raise RuntimeInspectionError(f"Cannot inspect {kind} {ref!r}: {exc}") from exc
+        message = f"Cannot inspect {kind} {ref!r}: {exc}"
+        if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
+            message += f": {sanitize_tty(exc.stderr.strip())}"
+        raise RuntimeInspectionError(message) from exc
 
     try:
         records = json.loads(result.stdout)
@@ -1450,7 +1481,7 @@ class PodmanRuntime:
                 if proc.returncode == 0:
                     log_debug(f"force_remove: {name} (done)")
                     results.append(ContainerRemoveResult(name=name, removed=True))
-                elif "no such container" in (proc.stderr or "").lower():
+                elif proc.returncode == 1 and "no such container" in (proc.stderr or "").lower():
                     log_debug(f"force_remove: {name} already absent")
                     results.append(ContainerRemoveResult(name=name, removed=True))
                 else:
@@ -1464,6 +1495,7 @@ class PodmanRuntime:
                         name=name,
                         removed=False,
                         error=f"timed out after {_CONTAINER_REMOVE_TIMEOUT}s",
+                        timed_out=True,
                     )
                 )
             except FileNotFoundError:
