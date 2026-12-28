@@ -50,7 +50,7 @@ from .protocol import (
 from .storage_diagnostics import storage_permission_diagnostics
 
 _SENSITIVE_KEY_RE = re.compile(r"(?i)(KEY|TOKEN|SECRET|API|PASSWORD|PRIVATE)")
-_ALWAYS_REDACT_KEYS = frozenset({"CODE_REPO", "CLONE_FROM"})
+_ALWAYS_REDACT_KEYS = frozenset({"CODE_REPO", "CLONE_FROM", "GATE_REMOTE_URL"})
 
 
 def redact_env_args(cmd: list[str]) -> list[str]:
