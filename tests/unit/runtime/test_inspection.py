@@ -25,6 +25,7 @@ _ID = "a" * 64
 _IMAGE_ID = "b" * 64
 _SOURCE = str(MOCK_BASE / "workspace")
 _DESTINATION = "/workspace"
+_REMOVING = {"Names": ["target"], "Id": _ID, "State": "removing"}
 
 
 def _container_record(**changes):
@@ -73,6 +74,59 @@ def test_container_snapshot_is_one_observation_with_pinned_image(run, backend):
     assert run.call_count == 1
     assert run.call_args.args[0] == ["podman", "container", "inspect", "--", "target"]
     assert run.call_args.kwargs["timeout"] > 0
+
+
+def test_removing_id_needs_no_writable_layer(run):
+    """The listing still identifies the target after storage teardown breaks inspect."""
+    run.return_value = _completed(stdout=json.dumps([_REMOVING]))
+    assert PodmanRuntime().container("target").removing_id() == _ID
+    cmd = run.call_args.args[0]
+    assert cmd[:3] == ["podman", "ps", "-a"]
+    assert "--no-trunc" in cmd
+    assert "name=^target$" in cmd
+    assert run.call_args.kwargs["timeout"] > 0
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [],
+        [_REMOVING, _REMOVING],
+        [_REMOVING | {"Names": ["target-extra"]}],
+        [_REMOVING | {"Names": ["other", "target"]}],
+        [_REMOVING | {"Id": _ID[:12]}],
+        [_REMOVING | {"Id": "z" * 64}],
+        [_REMOVING | {"State": "running", "Status": "Removing"}],
+        [_REMOVING | {"State": "exited"}],
+        [{}],
+    ],
+)
+def test_removing_id_requires_one_exact_match(run, rows):
+    """A name filter alone never authorizes finishing removal."""
+    run.return_value = _completed(stdout=json.dumps(rows))
+    assert PodmanRuntime().container("target").removing_id() is None
+
+
+def test_removing_id_refuses_unavailable_listings(run):
+    """No fallback to a name when the listing is broken."""
+    run.side_effect = [
+        _completed(125, json.dumps([_REMOVING])),
+        _completed(stdout="not JSON"),
+        subprocess.TimeoutExpired("podman", 1),
+        FileNotFoundError(),
+    ]
+    target = PodmanRuntime().container("target")
+    assert all(target.removing_id() is None for _ in range(4))
+
+
+def test_null_removing_id_tracks_state():
+    """An ID alone is not evidence that removal started."""
+    runtime = NullRuntime()
+    runtime.set_container_id("target", _ID)
+    target = runtime.container("target")
+    assert target.removing_id() is None
+    runtime.set_container_state("target", "removing")
+    assert target.removing_id() == _ID
 
 
 @pytest.mark.parametrize("empty", [None, []])
@@ -210,6 +264,17 @@ def test_failed_inspection_with_present_or_unavailable_object_raises(run, handle
     with pytest.raises(RuntimeInspectionError, match="Cannot inspect") as caught:
         handle.inspect()
     assert isinstance(caught.value.__cause__, subprocess.CalledProcessError)
+
+
+def test_failed_inspection_surfaces_only_terminal_safe_stderr(run):
+    """Show the missing layer diagnostic, not environment values from stdout."""
+    failure = _completed(125, "private environment")
+    failure.stderr = "Error: layer not known\x1b[2J"
+    run.side_effect = [failure, _completed()]
+    with pytest.raises(RuntimeInspectionError, match="layer not known") as caught:
+        PodmanRuntime().container("target").inspect()
+    assert "\x1b" not in str(caught.value)
+    assert "private environment" not in str(caught.value)
 
 
 @pytest.mark.parametrize("phase", ["inspect", "exists"])

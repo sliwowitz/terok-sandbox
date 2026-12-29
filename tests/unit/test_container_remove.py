@@ -105,17 +105,19 @@ class TestForceRemove:
         assert result.removed is True
         assert result.error is None
 
+    @pytest.mark.parametrize("reason", ["container is locked", "cleanup failed: no such container"])
     @patch("terok_sandbox.runtime.podman.subprocess.run")
-    def test_podman_error_reports_failure(self, mock_run) -> None:
+    def test_podman_error_reports_failure(self, mock_run, reason) -> None:
         """Non-zero returncode with stderr surfaces as the reason."""
         mock_run.return_value = subprocess.CompletedProcess(
-            args=[], returncode=125, stderr="Error: container is locked\n"
+            args=[], returncode=125, stderr=f"Error: {reason}\n"
         )
         containers, runtime = self._containers("c1")
         [result] = runtime.force_remove(containers)
 
         assert result.removed is False
-        assert result.error == "Error: container is locked"
+        assert result.error == f"Error: {reason}"
+        assert not result.timed_out
 
     @patch("terok_sandbox.runtime.podman.subprocess.run")
     def test_podman_error_with_empty_stderr(self, mock_run) -> None:
@@ -135,6 +137,7 @@ class TestForceRemove:
         [result] = runtime.force_remove(containers)
 
         assert result.removed is False
+        assert result.timed_out
         assert "timed out" in result.error  # type: ignore[operator]
 
     @patch("terok_sandbox.runtime.podman.subprocess.run")
