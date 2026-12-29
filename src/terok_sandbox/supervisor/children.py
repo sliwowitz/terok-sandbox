@@ -133,8 +133,8 @@ async def _run_verdict(cfg: SidecarConfig, paths: SupervisorPaths, stop: asyncio
 async def _run_clearance(cfg: SidecarConfig, paths: SupervisorPaths, stop: asyncio.Event) -> None:
     """Clearance hub plus the desktop notifier/subscriber it feeds.
 
-    The hub subscribes to the verdict server (over ``verdict_socket``);
-    the subscriber turns ``connection_blocked`` events into D-Bus popups.
+    The hub hands each verdict to the verdict server (over ``verdict_socket``);
+    the subscriber shows the hub's open questions as D-Bus popups.
     ``create_notifier`` is no-fail — it degrades to a null notifier when
     no session bus is reachable — so the hub is the only bring-up here
     that can fail the child.

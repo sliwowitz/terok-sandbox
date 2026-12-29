@@ -2648,8 +2648,8 @@ wheels = [
 
 [[package]]
 name = "terok-clearance"
-version = "0.8.4a1"
-source = { url = "https://github.com/terok-ai/terok-clearance/releases/download/v0.8.4a1/terok_clearance-0.8.4a1-py3-none-any.whl" }
+version = "0.8.4a2"
+source = { url = "https://github.com/terok-ai/terok-clearance/releases/download/v0.8.4a2/terok_clearance-0.8.4a2-py3-none-any.whl" }
 dependencies = [
     { name = "asyncvarlink" },
     { name = "dbus-fast" },
@@ -2658,7 +2658,7 @@ dependencies = [
     { name = "terok-util" },
 ]
 wheels = [
-    { url = "https://github.com/terok-ai/terok-clearance/releases/download/v0.8.4a1/terok_clearance-0.8.4a1-py3-none-any.whl", hash = "sha256:a28f864b18b013aa1b19eb84d29793ac307c0f5f3c37935e1f9f34af22c040e1" },
+    { url = "https://github.com/terok-ai/terok-clearance/releases/download/v0.8.4a2/terok_clearance-0.8.4a2-py3-none-any.whl", hash = "sha256:ffb536c0ca2dfbb8ddb8ac7a88bf57a4d9af7db5643c81ded992699ee792167d" },
 ]
 
 [package.metadata]
@@ -2730,8 +2730,8 @@ requires-dist = [
     { name = "pydantic", specifier = "~=2.13" },
     { name = "ruamel-yaml", specifier = "==0.19.1" },
     { name = "sqlcipher3", specifier = "==0.6.5" },
-    { name = "terok-clearance", url = "https://github.com/terok-ai/terok-clearance/releases/download/v0.8.4a1/terok_clearance-0.8.4a1-py3-none-any.whl" },
-    { name = "terok-shield", url = "https://github.com/terok-ai/terok-shield/releases/download/v0.10.1a2/terok_shield-0.10.1a2-py3-none-any.whl" },
+    { name = "terok-clearance", url = "https://github.com/terok-ai/terok-clearance/releases/download/v0.8.4a2/terok_clearance-0.8.4a2-py3-none-any.whl" },
+    { name = "terok-shield", url = "https://github.com/terok-ai/terok-shield/releases/download/v0.10.1a3/terok_shield-0.10.1a3-py3-none-any.whl" },
     { name = "terok-util", url = "https://github.com/terok-ai/terok-util/releases/download/v0.5.1a1/terok_util-0.5.1a1-py3-none-any.whl" },
 ]
 
@@ -2766,15 +2766,15 @@ test = [
 
 [[package]]
 name = "terok-shield"
-version = "0.10.1a2"
-source = { url = "https://github.com/terok-ai/terok-shield/releases/download/v0.10.1a2/terok_shield-0.10.1a2-py3-none-any.whl" }
+version = "0.10.1a3"
+source = { url = "https://github.com/terok-ai/terok-shield/releases/download/v0.10.1a3/terok_shield-0.10.1a3-py3-none-any.whl" }
 dependencies = [
     { name = "pydantic" },
     { name = "pyyaml" },
     { name = "terok-util" },
 ]
 wheels = [
-    { url = "https://github.com/terok-ai/terok-shield/releases/download/v0.10.1a2/terok_shield-0.10.1a2-py3-none-any.whl", hash = "sha256:f2cd9621118209737738e226e62d1415295a2631df99ebe8374789c1318c2081" },
+    { url = "https://github.com/terok-ai/terok-shield/releases/download/v0.10.1a3/terok_shield-0.10.1a3-py3-none-any.whl", hash = "sha256:6c9fe5c4e2927e74e72acad122932c0a6062c1908a41e2b0f85d6336613a04cc" },
 ]
 
 [package.metadata]
