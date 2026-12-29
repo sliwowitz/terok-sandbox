@@ -703,7 +703,7 @@ class ShieldManager:
         Thin wrapper that spares callers from reaching into
         [`terok_shield.simple_clearance`][terok_shield.simple_clearance]
         and rebuilding the ``state_dir`` themselves.  Refuses to run
-        when the D-Bus clearance hub is already handling the session.
+        while a clearance hub listens for the container's events.
         """
         from terok_shield.simple_clearance import run_simple_clearance
 
