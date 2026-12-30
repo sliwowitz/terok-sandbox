@@ -234,6 +234,21 @@ def test_installer_checks_every_directory_link_ancestry(
     assert "Refusing to run" in _tamper_verdict(alias)
 
 
+def test_installer_checks_a_link_target_that_ends_in_a_newline(tmp_path: Path) -> None:
+    """The shell drops trailing newlines, which would check a safe directory beside the real one."""
+    decoy, target = tmp_path / "lib", tmp_path / "lib\n"
+    for directory in (decoy, target):
+        directory.mkdir(mode=0o755)
+    script = target / "install.sh"
+    script.write_text("#!/bin/bash\n")
+    script.chmod(0o644)
+    (tmp_path / "lib64").symlink_to(target.name, target_is_directory=True)
+    alias = tmp_path / "lib64" / script.name
+    assert "ACCEPTED" in _tamper_verdict(alias)
+    target.chmod(0o777)
+    assert "Refusing to run" in _tamper_verdict(alias)
+
+
 @pytest.mark.parametrize("unsafe", ["symlink", "writable"])
 def test_installer_directory_alias_does_not_waive_file_checks(tmp_path: Path, unsafe: str) -> None:
     """Accepting directory aliases does not permit a symlinked or writable input file."""
@@ -271,7 +286,7 @@ def test_repeated_directory_aliases_are_checked_once(tmp_path: Path) -> None:
         timeout=5,
     )
     assert result.returncode == 0, result.stderr
-    assert result.stderr.count("readlink -z --") == aliases
+    assert result.stderr.count("readlink -n --") == aliases
 
 
 def test_both_installers_share_one_tamper_prologue() -> None:

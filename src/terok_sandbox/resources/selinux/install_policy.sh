@@ -92,7 +92,10 @@ _reject_unsafe() {
             if [[ -L "$_dir" ]]; then
                 # One hop, not realpath: intermediate links have parents
                 # that disappear from the final canonical pathname.
-                IFS= read -r -d '' _link < <(readlink -z -- "$_dir") || exit 1
+                # The trailing x keeps a newline that ends the target, which
+                # $() would strip; BusyBox has no readlink -z.
+                _link=$(readlink -n -- "$_dir" && printf x) || exit 1
+                _link="${_link%x}"
                 [[ "$_link" == /* ]] || _link="$_parent/$_link"
                 _pending+=("$_link")
             else
