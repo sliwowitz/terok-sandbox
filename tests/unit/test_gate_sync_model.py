@@ -1144,7 +1144,9 @@ class TestMovedTags:
         result = gate.sync()
 
         assert result["success"] is False
-        assert "unable to update local ref" in result["errors"][0]
+        # Git versions word this differently, but each names the ref it could not write.
+        complaints = [line for line in result["errors"][0].splitlines() if "error: " in line]
+        assert any(f"{_INCOMING_PREFIX}master" in line for line in complaints)
 
     def test_deleted_upstream_tag_is_kept(self, tmp_path: Path) -> None:
         upstream = _make_upstream(tmp_path)
