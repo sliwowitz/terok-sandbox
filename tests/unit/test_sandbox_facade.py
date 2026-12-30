@@ -259,20 +259,6 @@ class TestRunSpec:
         assert spec.override == ("api.foo.com",)
         assert spec.provider_allow == ("telemetry.example",)
 
-    def test_deprecated_gpu_enabled_alias_maps_to_gpus(self) -> None:
-        """``gpu_enabled=True`` still works but warns and folds into ``gpus``."""
-        with pytest.warns(DeprecationWarning, match="gpu_enabled"):
-            spec = _make_spec(gpu_enabled=True)
-        assert spec.gpus == "all"
-        with pytest.warns(DeprecationWarning, match="gpu_enabled"):
-            spec = _make_spec(gpu_enabled=False)
-        assert spec.gpus is None
-
-    def test_gpus_and_gpu_enabled_together_rejected(self) -> None:
-        """An explicit selector plus the deprecated alias is a caller bug."""
-        with pytest.raises(ValueError, match="not both"):
-            _make_spec(gpus=(("amd", None),), gpu_enabled=True)
-
     def test_restricted_mode(self) -> None:
         """Restricted spec carries through the frozen dataclass."""
         spec = _make_spec(unrestricted=False)
