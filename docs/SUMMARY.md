@@ -3,6 +3,7 @@
     * [`prepare` / `run` / `cleanup`](prepare-run-cleanup.md)
     * [Credentials DB encryption](credentials-encryption.md)
     * [Audit logging](audit-logging.md)
+    * [Transparent vault](transparent-vault.md)
     * [SELinux policies](selinux.md)
 * Developer Guide
     * [Code Metrics](code-metrics.md)

@@ -670,8 +670,12 @@ async def _stream_upstream(
     multiple ``Link`` values.
     """
     resp = web.StreamResponse(status=upstream.status)
+    # Transparent clients follow redirects through Shield as new requests.
+    withheld = _WITHHELD_RESPONSE_HEADERS
+    if request.app[_KEY_TRANSPARENT]:
+        withheld = withheld - {"location"}
     for name, value in upstream.headers.items():
-        if name.lower() not in _WITHHELD_RESPONSE_HEADERS:
+        if name.lower() not in withheld:
             resp.headers.add(name, value)
     await resp.prepare(request)
     async for chunk in upstream.content.iter_any():
@@ -973,7 +977,11 @@ async def _forward_http(
             ) as upstream:
                 connection_established = True
                 location = upstream.headers.get("location")
-                if location and _is_followable_redirect(upstream.status, request.method):
+                if (
+                    not request.app[_KEY_TRANSPARENT]
+                    and location
+                    and _is_followable_redirect(upstream.status, request.method)
+                ):
                     return await _resolve_redirect(
                         request,
                         location,

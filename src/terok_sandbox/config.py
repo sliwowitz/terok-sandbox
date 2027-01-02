@@ -25,6 +25,7 @@ from .paths import (
     config_root as _config_root,
     read_config_section,
     read_config_top_level,
+    relay_socket,
     runtime_root as _runtime_root,
     state_root as _state_root,
     vault_root as _vault_root,
@@ -593,6 +594,11 @@ class SandboxConfig:
 
         if find_spec("mitmproxy") is None:
             raise ValueError("Install the mitm extra for vault.proxy: mitm")
+
+    def private_vault_socket(self, container_name: str) -> Path:
+        """Host-only Unix endpoint that the MITM and operator diagnostics use."""
+        _validate_container_name(container_name)
+        return relay_socket(self.runtime_dir, container_name)
 
     def mitm_dir(self, container_name: str) -> Path:
         """Private CA and opt-in diagnostics; never mount this directory."""

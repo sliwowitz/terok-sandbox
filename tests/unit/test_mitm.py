@@ -147,3 +147,115 @@ async def test_broker_checks_original_authority_and_route(tmp_path: Path) -> Non
             send.assert_awaited_once()
             assert send.await_args.kwargs["upstream_url"] == f"{upstream}/events"
             assert send.await_args.kwargs["headers"]["Authorization"] == "Bearer synthetic"
+
+        # A redirect is a new task connection, never a second host-side dial.
+        async def redirect(_request):
+            raise web.HTTPFound(location="/storage")
+
+        origin = web.Application()
+        origin.router.add_get("/api", redirect)
+        async with TestServer(origin) as upstream_server:
+            session = app[token_broker._KEY_PROXY_CLIENT]
+            reply = session.get(upstream_server.make_url("/api"), allow_redirects=False)
+            with patch.object(session, "request", return_value=reply) as dial:
+                response = await client.get("/api", headers=auth, allow_redirects=False)
+                assert response.status == 302
+                assert response.headers["Location"] == "/storage"
+                dial.assert_called_once()
+
+
+@pytest.mark.parametrize("mode", ["off", "metadata", "capture"])
+def test_opt_in_history(tmp_path: Path, mode: str) -> None:
+    """Only capture sees content; even then the history and each sample are bounded."""
+    import base64
+    import json
+    from types import SimpleNamespace
+
+    from terok_sandbox.supervisor import observation
+
+    observer = observation.Observation(tmp_path, mode)
+    request = SimpleNamespace(
+        host_header=_HOST,
+        method="POST",
+        stream=True,
+        headers={"Authorization": _PHANTOM},
+        path="/?secret",
+    )
+    flow = SimpleNamespace(id="test", request=request, error=None)
+    observer.observe("requestheaders", flow, 443)
+    if mode == "off":
+        assert not observer.path.exists()
+        return
+    assert observer.path.stat().st_mode & 0o777 == 0o600
+    text = observer.path.read_text()
+    assert _HOST in text and _PHANTOM not in text and "secret" not in text
+    if mode == "metadata":
+        assert request.stream is True
+        return
+    body = b"sample" * observation._MAX_SAMPLE
+    assert request.stream(body) == body
+    assert request.stream(body) == body
+    header, data = observer.path.read_text().splitlines()
+    assert json.loads(header)["method"] == "POST"
+    assert base64.b64decode(json.loads(data)["base64"]) == body[: observation._MAX_SAMPLE]
+    size = observer.path.stat().st_size
+    with patch.object(observation, "_MAX_HISTORY", size):
+        observer.observe("requestheaders", flow, 443)
+    assert observer.path.stat().st_size == size
+
+
+@pytest.mark.needs_loopback
+async def test_forward_only_the_admitted_destination(tmp_path: Path) -> None:
+    """Shared IPs do not confer hostname grants; no client-supplied name is dialled."""
+    pytest.importorskip("mitmproxy")
+    from terok_sandbox.supervisor import mitm
+
+    target = ("192.0.2.90", 80)
+    master = mitm._engine(tmp_path)
+    connect = asyncio.open_connection
+    dials = []
+
+    async def upstream(reader, writer):
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        await writer.drain()
+        writer.close()
+
+    async def dial(address, port, **kwargs):
+        dials.append((address, port))
+        return await connect(_LOOPBACK, server.sockets[0].getsockname()[1])
+
+    async def relay(reader, writer):
+        handler = mitm._Connection(
+            master,
+            reader,
+            writer,
+            writer.get_extra_info("peername"),
+            target,
+            tmp_path,
+            tmp_path / "unused",
+        )
+        await handler.handle_client()
+
+    async def request():
+        reader, writer = await connect(_LOOPBACK, listener.sockets[0].getsockname()[1])
+        writer.write(f"GET / HTTP/1.1\r\nHost: {_HOST}\r\nConnection: close\r\n\r\n".encode())
+        try:
+            return await reader.read()
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(upstream, _LOOPBACK, 0)
+    listener = await asyncio.start_server(relay, _LOOPBACK, 0)
+    try:
+        async with server, listener, asyncio.timeout(7):
+            with (
+                patch.object(mitm, "allows_http", side_effect=[True, False]) as policy,
+                patch.object(asyncio, "open_connection", side_effect=dial),
+            ):
+                assert b"200 OK" in await request()
+                assert b"200 OK" not in await request()
+                policy.assert_called_with(tmp_path, _HOST, *target)
+                assert dials == [target]
+    finally:
+        await master.done()

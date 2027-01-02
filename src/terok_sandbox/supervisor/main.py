@@ -24,6 +24,7 @@ The children, in launch order:
 * ``signer`` — the token-gated SSH-agent
   ([`start_ssh_signer`][terok_sandbox.vault.ssh.signer.start_ssh_signer]).
 * ``wayland`` — optional stock wl-mitm with a restricted compositor policy.
+* ``mitm`` — transparent HTTP(S) child plus the task-side listener helper.
 
 The parent awaits ``podman wait <container_id>``; when the container
 exits (or every child dies first) it terminates the children in reverse
@@ -44,6 +45,7 @@ from pathlib import Path
 
 from terok_util import require_host_tool
 
+from ..paths import relay_socket
 from .children import _install_signal_handlers
 from .launcher import ChildHandle, finish_output, launch_child
 from .sidecar import SupervisorPaths, load_sidecar, wired_services
@@ -147,7 +149,9 @@ async def run_supervisor(
         # outlive the supervisor and confuse the next launch.
         shutil.rmtree(paths.container_runtime_dir, ignore_errors=True)
         if cfg.interception != "off":
-            shutil.rmtree(cfg.runtime_dir / "relay" / cfg.container_name, ignore_errors=True)
+            shutil.rmtree(
+                relay_socket(cfg.runtime_dir, cfg.container_name).parent, ignore_errors=True
+            )
 
 
 async def _launch_children(

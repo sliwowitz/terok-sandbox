@@ -165,3 +165,8 @@ def namespace_config_root() -> Path:
     package's config directory.
     """
     return namespace_config_dir("", env_var="TEROK_CONFIG_DIR")
+
+
+def relay_socket(runtime_dir: Path, container_name: str) -> Path:
+    """The broker's host-only socket outside the mounted service directory."""
+    return runtime_dir / "relay" / container_name / "vault.sock"

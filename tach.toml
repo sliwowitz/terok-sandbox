@@ -521,6 +521,11 @@ depends_on = [
 ]
 
 [[modules]]
+path = "terok_sandbox.supervisor.observation"
+layer = "foundation"
+depends_on = []
+
+[[modules]]
 path = "terok_sandbox.supervisor.redirect"
 layer = "foundation"
 depends_on = []
@@ -551,7 +556,7 @@ depends_on = []
 [[modules]]
 path = "terok_sandbox.supervisor.sidecar"
 layer = "foundation"
-depends_on = ["terok_sandbox.wayland", "terok_sandbox.podman_args"]
+depends_on = ["terok_sandbox.wayland", "terok_sandbox.podman_args", "terok_sandbox.paths"]
 
 # Post-start supervision check — reads the sidecar + polls the supervisor's
 # sockets so the launch path can shout when a container comes up unsupervised.

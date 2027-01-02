@@ -29,6 +29,7 @@ from mitmproxy.proxy.layers.modes import TransparentProxy
 
 from ..integrations.shield import RELAY_ADDRESS, allows_http, is_relay_host
 from ..vault.daemon.token_broker import AUTH_HEADERS
+from .observation import Observation
 from .redirect import receive
 
 if TYPE_CHECKING:
@@ -51,7 +52,10 @@ async def serve(cfg: SidecarConfig, paths: SupervisorPaths, stop: asyncio.Event)
     logger.addHandler(logging.NullHandler())
     master = _engine(cfg.mitm_dir)
     try:
-        accept = partial(_accept, master, cfg.shield_dir, cfg.tcp_port or paths.vault_socket)
+        observer = Observation(cfg.mitm_dir, cfg.mitm_observability)
+        accept = partial(
+            _accept, master, cfg.shield_dir, cfg.tcp_port or paths.vault_socket, observer=observer
+        )
         with socket.socket(fileno=sys.stdin.fileno()) as control:
             await receive(control, cfg.ipc_mode, accept, stop)
     finally:
@@ -69,7 +73,13 @@ def _engine(directory: Path) -> Master:
 
 
 async def _accept(
-    master: Master, policy: Path, broker: Path | int, stream: socket.socket, original: socket.socket
+    master: Master,
+    policy: Path,
+    broker: Path | int,
+    stream: socket.socket,
+    original: socket.socket,
+    *,
+    observer: Observation | None = None,
 ) -> None:
     """Take the peer and pre-NAT destination only from the kernel."""
     with original, stream:
@@ -82,7 +92,9 @@ async def _accept(
                 original.close()
             reader, writer = await asyncio.open_connection(sock=stream)
             try:
-                handler = _Connection(master, reader, writer, peer, target, policy, broker)
+                handler = _Connection(
+                    master, reader, writer, peer, target, policy, broker, observer
+                )
                 await handler.handle_client()
             finally:
                 writer.close()
@@ -102,11 +114,13 @@ class _Connection(server.LiveConnectionHandler):
         target: tuple[str, int],
         policy: Path,
         broker: Path | int,
+        observer: Observation | None = None,
     ) -> None:
         super().__init__(reader, writer, master.options, mode_specs.ProxyMode.parse("transparent"))
         self.master = master
         self.policy = policy
         self.broker = broker
+        self.observer = observer
         self.target = target
         self.approved: set[tuple[str, int]] = set()
         self.client.peername = peer
@@ -128,6 +142,12 @@ class _Connection(server.LiveConnectionHandler):
                 flow.response.stream = True
             elif hook.name == "websocket_message":
                 del flow.websocket.messages[:-1]
+            if self.observer and hook.name in (
+                "requestheaders",
+                "responseheaders",
+                "websocket_message",
+            ):
+                self.observer.observe(hook.name, flow, self.target[1])
 
     def _authorize(self, flow: http.HTTPFlow) -> None:
         """Bind Host and :authority to TLS SNI and the original port on every stream."""

@@ -42,6 +42,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ..paths import relay_socket
 from ..podman_args import WAYLAND_RUNTIME_SUBDIR, WAYLAND_SOCKET_NAME
 from ..vault.context import BrokerContext
 from ..wayland import WaylandMode, WaylandSession
@@ -55,7 +56,7 @@ _logger = logging.getLogger("terok-supervisor")
 
 #: Every supervisor service, in launch order: verdict before clearance
 #: (the hub connects to it), gate before vault (the container clones
-#: through the gate first), then vault, signer, and optional Wayland. The runner table in
+#: through the gate first), then vault, signer, and the optional proxies. The runner table in
 #: [`children`][terok_sandbox.supervisor.children] keys on these names and
 #: takes its launch order from them.
 #:
@@ -306,7 +307,7 @@ class SupervisorPaths:
             container_id=container_id,
             container_runtime_dir=container_runtime_dir,
             vault_socket=(
-                runtime_dir / "relay" / container_name / "vault.sock"
+                relay_socket(runtime_dir, container_name)
                 if private_vault
                 else container_runtime_dir / "vault" / "vault.sock"
             ),
@@ -323,7 +324,7 @@ class SupervisorPaths:
 def wired_services(cfg: SidecarConfig) -> tuple[str, ...]:
     """The services *cfg* wires, in launch order.
 
-    Three parts of the set are conditional:
+    The following services are conditional:
 
     * the gate — a sidecar without a mirror path and a token has no repo
       to serve;
@@ -336,6 +337,7 @@ def wired_services(cfg: SidecarConfig) -> tuple[str, ...]:
       the container muted.)
     * Wayland — included only when the task requested a proxy and its host
       binary and desktop endpoint were resolved for this start.
+    * MITM — required only for a task with transparent interception.
 
     The parent launches no child for a service left out, and the doctor's
     children check expects none — nor any of ``OPTIONAL_SERVICES``, whose

@@ -13,6 +13,7 @@ from terok_sandbox.supervisor.redirect import _listen, receive
 _LOOPBACK = "127.0.0.1"
 
 
+@pytest.mark.needs_loopback
 @pytest.mark.parametrize("mode", ["socket", "tcp"])
 async def test_redirect_transports(mode: str) -> None:
     """Exercise real fd passing, payloads in both directions and shutdown."""

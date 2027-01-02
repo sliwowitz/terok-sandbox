@@ -33,8 +33,8 @@ socket and the notifier only drives the subscriber), while ``verdict``,
 ``vault``, ``signer``, and ``gate`` are one service each.  ``gate`` only
 runs when the sidecar wired it, and ``verdict`` and ``clearance`` not at
 all when the sidecar says ``services.clearance: off``.
-``wayland`` supervises an optional stock wl-mitm process without opening
-the credential store.
+Neither the optional ``wayland`` compositor proxy nor the transparent
+``mitm`` web proxy opens the credential store.
 """
 
 from __future__ import annotations
@@ -339,7 +339,7 @@ async def _run_signer(cfg: SidecarConfig, paths: SupervisorPaths, stop: asyncio.
 #: insertion order here: verdict before clearance (the hub connects to
 #: it), gate before vault (the container clones through the gate first),
 #: then vault and signer (secret-holders come up once their consumers are
-#: waiting), the optional Wayland proxy last.  The keys are the wire
+#: waiting), then the Wayland and web proxies.  The keys are the wire
 #: vocabulary of ``supervise-child``.
 _RUNNERS: dict[str, _Runner] = {
     "verdict": _run_verdict,
