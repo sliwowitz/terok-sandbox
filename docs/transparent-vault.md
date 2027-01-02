@@ -49,10 +49,22 @@ When the proxy stops, the firewall does **not** retry redirected traffic
 directly.
 
 A task trusts a read-only public bundle. Its CA key stays in the sandbox
-state directory at `mitm/<container-name>/` across restarts. Recreate
-rather than restart when changing the proxy, scope, transport, or
-observation mode. Use native mode if a client pins certificates or
-ignores the supplied trust configuration.
+state directory at `mitm/<container-name>/` across restarts. Use native
+mode if a client pins certificates or ignores the supplied trust configuration.
+
+## Changing an existing task
+
+Changing `vault.proxy` or `vault.mitm_scope` affects newly created
+containers only. A restart or Shield policy reload updates the eligible
+provider hosts but keeps the container's original proxy and scope. For
+example, after switching to `mitm`, an existing native task still uses
+the native forwarder. **Recreate the task container to switch.**
+
+An existing MITM task still needs the experimental flag, Shield, vault
+protection and the `mitm` extra, even after switching back to `native`.
+Restart and reload refuse to reuse it if `services.mode` or
+`vault.mitm_observability` changed, or if its trust bundle, Shield state
+or supervisor configuration is missing. Restore the original settings or recreate the container.
 
 ## Observation
 

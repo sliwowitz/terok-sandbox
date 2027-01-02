@@ -17,7 +17,7 @@ import shlex
 import subprocess  # nosec B404 - container exec for ready-marker probing - container exec for ready-marker probing
 import sys
 import tarfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import TYPE_CHECKING
@@ -645,7 +645,6 @@ class Sandbox:
         security_deny: tuple[str, ...] = (),
         relay_only: tuple[str, ...] = (),
         relay_hosts: tuple[str, ...] = (),
-        interception: str = "off",
         provider_allow: tuple[str, ...] = (),
         project_allow: tuple[str, ...] = (),
         override: tuple[str, ...] = (),
@@ -659,13 +658,13 @@ class Sandbox:
         ``podman start`` enforces *current* policy instead of the bundle
         frozen at creation (see
         [`ShieldManager.refresh`][terok_sandbox.ShieldManager.refresh]).
-        """
-        self.mitm_preflight(container)
-        if interception != self._cfg.interception:
-            raise ValueError("Shield interception does not match task configuration")
 
+        Pass current eligible *relay_hosts* regardless of the configured proxy.
+        Only a container created with interception uses them, at its saved scope.
+        """
         from .integrations.shield import ShieldManager, ShieldRuntime
 
+        interception = self.mitm_preflight(container)
         ShieldManager(
             task_dir,
             self._cfg,
@@ -674,7 +673,7 @@ class Sandbox:
             container,
             security_deny=security_deny,
             relay_only=relay_only,
-            relay_hosts=relay_hosts,
+            relay_hosts=relay_hosts if interception != "off" else (),
             interception=interception,
             provider_allow=provider_allow,
             project_allow=project_allow,
@@ -690,7 +689,6 @@ class Sandbox:
         security_deny: tuple[str, ...] = (),
         relay_only: tuple[str, ...] = (),
         relay_hosts: tuple[str, ...] = (),
-        interception: str = "off",
         provider_allow: tuple[str, ...] = (),
         project_allow: tuple[str, ...] = (),
         override: tuple[str, ...] = (),
@@ -704,12 +702,9 @@ class Sandbox:
         returns that posture (see
         [`ShieldManager.reload`][terok_sandbox.ShieldManager.reload]).
         """
-        self.mitm_preflight(container)
-        if interception != self._cfg.interception:
-            raise ValueError("Shield interception does not match task configuration")
-
         from .integrations.shield import ShieldManager, ShieldRuntime
 
+        interception = self.mitm_preflight(container)
         return ShieldManager(
             task_dir,
             self._cfg,
@@ -718,7 +713,7 @@ class Sandbox:
             container,
             security_deny=security_deny,
             relay_only=relay_only,
-            relay_hosts=relay_hosts,
+            relay_hosts=relay_hosts if interception != "off" else (),
             interception=interception,
             provider_allow=provider_allow,
             project_allow=project_allow,
@@ -1014,7 +1009,8 @@ class Sandbox:
     def start(self, container_name: str, *, hooks: LifecycleHooks | None = None) -> None:
         """Start a previously created container, re-establishing its scaffolding.
 
-        Ensures the per-container runtime directory exists first (see
+        Recheck retained desktop and vault access before changing state.
+        Ensure the per-container runtime directory exists (see
         [`ensure_container_runtime_dir`][terok_sandbox.config.SandboxConfig.ensure_container_runtime_dir]):
         it is the bind-mount source for the in-container ``/run/terok``
         socket dir, it lives on the reboot-wiped ``$XDG_RUNTIME_DIR``
@@ -1029,6 +1025,8 @@ class Sandbox:
         Fires *hooks.post_start* after a successful start.
         """
         require_setup(check_setup(self._cfg, live=True))
+        self.wayland_preflight(container_name)
+        self.mitm_preflight(container_name)
         self._cfg.ensure_container_runtime_dir(container_name)
         self._desktop.refresh(container_name, hooks=hooks)
         handle = self._runtime.container(container_name)
@@ -1039,27 +1037,41 @@ class Sandbox:
         self._verify_supervision(container_name)
         self._desktop.verify(container_name, hooks=hooks)
 
-    def mitm_preflight(self, container_name: str) -> None:
-        """Do not restart with stale trust, transport, or observation settings."""
+    def mitm_preflight(self, container_name: str) -> str:
+        """Return the retained interception scope, validating it against current safeguards.
+
+        Only recreation changes the proxy or scope: the supervisor wiring, agent
+        endpoints and trust mount all belong to the existing container. Legacy
+        tasks without a sidecar or task CA use the native proxy (``off``).
+        """
         from .supervisor.sidecar import load_sidecar
 
         target = self._cfg.sidecar_path(container_name)
-        retained = load_sidecar(target) if target.exists() else None
-        if retained is None and target.exists():
+        directory = self._cfg.mitm_dir(container_name)
+        if not target.exists():
+            if directory.exists():
+                raise ValueError("Missing MITM supervisor sidecar; recreate the task container")
+            return "off"
+        retained = load_sidecar(target)
+        if retained is None or retained.container_name != container_name:
             raise ValueError("Unreadable supervisor sidecar; recreate the task container")
-        mode = retained.interception if retained else "off"
-        if mode != self._cfg.interception:
-            raise ValueError("Vault interception changed; recreate the task container")
-        if mode != "off" and retained:
-            self._cfg.validate_interception("crun")
-            if (
-                retained.ipc_mode != self._cfg.services_mode
-                or retained.mitm_observability != self._cfg.mitm_observability
-                or not (self._cfg.mitm_dir(container_name) / "mitmproxy-ca.pem").is_file()
-            ):
-                raise ValueError(
-                    "MITM configuration changed or missing; recreate the task container"
-                )
+        if retained.interception == "off":
+            return "off"
+
+        replace(
+            self._cfg, vault_proxy="mitm", mitm_scope=retained.interception
+        ).validate_interception("crun")
+        if (
+            retained.ipc_mode != self._cfg.services_mode
+            or retained.mitm_observability != self._cfg.mitm_observability
+            or retained.shield_dir is None
+            or not retained.shield_dir.is_dir()
+            or retained.mitm_dir != directory
+            or not (directory / "mitmproxy-ca.pem").is_file()
+            or not (directory / "trust.pem").is_file()
+        ):
+            raise ValueError("MITM configuration changed or missing; recreate the task container")
+        return retained.interception
 
     def wayland_preflight(self, container_name: str) -> None:
         """Validate retained desktop access without stopping the task or rewriting state.

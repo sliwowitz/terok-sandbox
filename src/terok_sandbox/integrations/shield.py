@@ -66,6 +66,7 @@ from terok_shield import (
     allows_http as allows_http,
     is_relay_host as is_relay_host,
     recorded_container_id,
+    recorded_interception,
     recorded_rotation_risk,
     validate_project_allow,  # noqa: F401 - re-exported; the rule a project allow obeys
     validate_target,  # noqa: F401 - re-exported for callers that keep host lists of their own
@@ -300,6 +301,13 @@ class ShieldManager:
             override=override,
         )
 
+    def _check_interception(self, interception: str) -> None:
+        """Never overwrite the bundle if its wiring disagrees with the supervisor."""
+        if recorded_interception(self.state_dir) != interception:
+            raise ValueError(
+                "Shield interception differs from the sidecar; recreate the task container"
+            )
+
     def refresh(
         self,
         container: str,
@@ -325,6 +333,7 @@ class ShieldManager:
         if self.disabled:
             warnings.warn(_DISABLED_WARNING, stacklevel=2)
             return
+        self._check_interception(interception)
         self.shield.refresh(
             container,
             security_deny=security_deny,
@@ -377,6 +386,7 @@ class ShieldManager:
         """
         if self.disabled:
             raise RuntimeError("shield is disabled — there is no policy to reload")
+        self._check_interception(interception)
         return self.shield.reload(
             container,
             security_deny=security_deny,

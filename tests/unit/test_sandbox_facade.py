@@ -426,7 +426,6 @@ class TestSandbox:
                 security_deny=("blocked.example",),
                 relay_only=("api.anthropic.com",),
                 relay_hosts=("api.anthropic.com",),
-                interception="off",
                 provider_allow=("telemetry.example",),
                 project_allow=("github.com",),
                 override=("api.foo.com",),
@@ -440,7 +439,7 @@ class TestSandbox:
                 "ctr",
                 security_deny=("blocked.example",),
                 relay_only=("api.anthropic.com",),
-                relay_hosts=("api.anthropic.com",),
+                relay_hosts=(),
                 interception="off",
                 provider_allow=("telemetry.example",),
                 project_allow=("github.com",),
@@ -461,7 +460,6 @@ class TestSandbox:
                 security_deny=("blocked.example",),
                 relay_only=("api.anthropic.com",),
                 relay_hosts=("api.anthropic.com",),
-                interception="off",
                 provider_allow=("telemetry.example",),
                 project_allow=("github.com",),
                 override=("api.foo.com",),
@@ -476,7 +474,7 @@ class TestSandbox:
                 "ctr",
                 security_deny=("blocked.example",),
                 relay_only=("api.anthropic.com",),
-                relay_hosts=("api.anthropic.com",),
+                relay_hosts=(),
                 interception="off",
                 provider_allow=("telemetry.example",),
                 project_allow=("github.com",),
@@ -1690,6 +1688,8 @@ def _launch_sidecar(cfg: SandboxConfig, tmp_path: Path) -> Path:
         "myc",
         broker_context=BrokerContext("proj", "7", "default"),
         cfg=cfg,
+        task_dir=tmp_path,
+        interception=cfg.interception,
         per_container=PerContainerResources(
             container_runtime_dir=cfg.container_runtime_dir("myc"),
             token_broker_port=vault_port,
@@ -1850,6 +1850,61 @@ class TestClearanceRefresh:
         assert not (tmp_path / "state").exists()
 
 
+def test_native_stays_native_when_mitm_is_requested(tmp_path: Path) -> None:
+    """Legacy tasks without a sidecar and native sidecars need no MITM prerequisites."""
+    cfg = _tcp_cfg(tmp_path, "off")
+    sandbox = Sandbox(dataclasses.replace(cfg, vault_proxy="mitm", experimental=False))
+    assert sandbox.mitm_preflight("myc") == "off"
+    sidecar = _launch_sidecar(cfg, tmp_path)
+    assert sandbox.mitm_preflight("myc") == "off"
+    sidecar.write_text("{}")
+    with pytest.raises(ValueError, match="Unreadable supervisor sidecar"):
+        sandbox.mitm_preflight("myc")
+
+
+@pytest.mark.parametrize("scope", ["providers", "all"])
+def test_shield_retains_interception_despite_config_drift(tmp_path: Path, scope: str) -> None:
+    """Restart and reload keep a MITM container's original scope and live relay hosts."""
+    cfg = dataclasses.replace(
+        _tcp_cfg(tmp_path, "off"), experimental=True, vault_proxy="mitm", mitm_scope=scope
+    )
+    (tmp_path / "shield").mkdir()
+    directory = cfg.mitm_dir("myc")
+    directory.mkdir(parents=True)
+    (directory / "mitmproxy-ca.pem").touch()
+    (directory / "trust.pem").touch()
+    hosts = ("api.anthropic.com",)
+    with (
+        patch("importlib.util.find_spec"),
+        patch("terok_sandbox.integrations.shield.Shield") as shield,
+        patch("terok_sandbox.integrations.shield.recorded_interception", return_value=scope),
+    ):
+        _launch_sidecar(cfg, tmp_path)
+        Sandbox(dataclasses.replace(cfg, vault_proxy="native")).shield_refresh(
+            "myc", tmp_path, relay_hosts=hosts
+        )
+        other_scope = "all" if scope == "providers" else "providers"
+        Sandbox(dataclasses.replace(cfg, mitm_scope=other_scope)).shield_reload(
+            "myc", tmp_path, relay_hosts=hosts
+        )
+        for operation in (shield.return_value.refresh, shield.return_value.reload):
+            assert operation.call_args.kwargs["interception"] == scope
+            assert operation.call_args.kwargs["relay_hosts"] == hosts
+
+
+def test_missing_sidecar_cannot_downgrade_a_shield_bundle(tmp_path: Path) -> None:
+    """Even if the sidecar and CA disappear, Shield can still identify a MITM task."""
+    sandbox = Sandbox(_tcp_cfg(tmp_path, "off"))
+    with (
+        patch("terok_sandbox.integrations.shield.Shield") as shield,
+        patch("terok_sandbox.integrations.shield.recorded_interception", return_value="providers"),
+    ):
+        for operation in (sandbox.shield_refresh, sandbox.shield_reload):
+            with pytest.raises(ValueError, match="Shield interception"):
+                operation("myc", tmp_path)
+        shield.assert_not_called()
+
+
 def test_mitm_wiring_and_retained_settings(tmp_path: Path) -> None:
     """Only trust crosses into the task; scope and key survive a restart, not teardown."""
     pytest.importorskip("mitmproxy")
@@ -1857,20 +1912,7 @@ def test_mitm_wiring_and_retained_settings(tmp_path: Path) -> None:
 
     cfg = dataclasses.replace(_tcp_cfg(tmp_path, "off"), experimental=True, vault_proxy="mitm")
     spec = _make_spec(container_name="myc", task_dir=tmp_path, interception=cfg.interception)
-    sidecar_path = write_sidecar(
-        "myc",
-        cfg=cfg,
-        per_container=PerContainerResources(
-            container_runtime_dir=cfg.container_runtime_dir("myc"),
-            token_broker_port=FAKE_SERVICE_PORTS[0],
-            ssh_signer_port=FAKE_SERVICE_PORTS[1],
-            gate_port=None,
-        ),
-        broker_context=BrokerContext("proj", "7", "default"),
-        task_dir=tmp_path,
-        interception=cfg.interception,
-    )
-    assert sidecar_path
+    sidecar_path = _launch_sidecar(cfg, tmp_path)
     sidecar = load_sidecar(sidecar_path)
     assert sidecar and "mitm" in wired_services(sidecar)
     assert sidecar.shield_dir == tmp_path / "shield"
@@ -1881,10 +1923,32 @@ def test_mitm_wiring_and_retained_settings(tmp_path: Path) -> None:
     assert prepare.call_args.kwargs["interception"] == "providers"
     mounts = [arg for arg in command if str(sidecar.mitm_dir) in arg]
     assert len(mounts) == 1 and "trust.pem:" in mounts[0] and mounts[0].endswith(",ro")
-    sandbox.mitm_preflight("myc")
-    with pytest.raises(ValueError, match="experimental"):
-        Sandbox(dataclasses.replace(cfg, experimental=False)).mitm_preflight("myc")
+    native = dataclasses.replace(cfg, vault_proxy="native")
     with pytest.raises(ValueError, match="recreate"):
-        Sandbox(dataclasses.replace(cfg, vault_proxy="native")).mitm_preflight("myc")
+        Sandbox(native).mitm_preflight("myc")
+    sidecar.shield_dir.mkdir()
+    assert Sandbox(native).mitm_preflight("myc") == "providers"
+    blocked = Sandbox(dataclasses.replace(native, experimental=False), runtime=MagicMock())
+    with patch.object(blocked._desktop, "refresh") as refresh:
+        with pytest.raises(ValueError, match="experimental"):
+            blocked.start("myc")
+        refresh.assert_not_called()
+    with pytest.raises(ValueError, match="Shield"):
+        Sandbox(dataclasses.replace(native, shield_disabled=True)).mitm_preflight("myc")
+    with (
+        patch("importlib.util.find_spec", return_value=None),
+        pytest.raises(ValueError, match="extra"),
+    ):
+        Sandbox(native).mitm_preflight("myc")
+    with pytest.raises(ValueError, match="recreate"):
+        Sandbox(dataclasses.replace(native, services_mode="socket")).mitm_preflight("myc")
+    with pytest.raises(ValueError, match="recreate"):
+        Sandbox(dataclasses.replace(native, mitm_observability="capture")).mitm_preflight("myc")
+    (sidecar.mitm_dir / "trust.pem").unlink()
+    with pytest.raises(ValueError, match="recreate"):
+        sandbox.mitm_preflight("myc")
+    sidecar_path.unlink()
+    with pytest.raises(ValueError, match="Missing MITM supervisor sidecar"):
+        sandbox.mitm_preflight("myc")
     remove_container_state("myc", cfg=cfg)
     assert not sidecar.mitm_dir.exists()

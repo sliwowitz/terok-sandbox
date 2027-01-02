@@ -125,8 +125,8 @@ class DesktopAccess:
         """Validate retained desktop access without stopping the task or rewriting state.
 
         Orchestrators call this before disrupting a running task; the
-        start-time [`refresh`][terok_sandbox.desktop.DesktopAccess.refresh]
-        repeats it, because a desktop may change in between.  A retained
+        [`Sandbox.start`][terok_sandbox.Sandbox.start] repeats it before
+        a refresh, because a desktop may change in between.  A retained
         direct bind needs readable metadata that matches it: missing optional
         state cannot remove a mount Podman already recorded.
 
@@ -159,7 +159,6 @@ class DesktopAccess:
         container's mounts stay what creation made them.
         """
         warn = _observer(hooks)
-        self.preflight(container_name)
         path = self._cfg.sidecar_path(container_name)
         if not path.exists():
             return

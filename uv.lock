@@ -3342,8 +3342,8 @@ test = [
 
 [[package]]
 name = "terok-shield"
-version = "0.11.1.dev450+g8d36af1ca"
-source = { git = "https://github.com/sliwowitz/terok-shield?rev=feat%2Ftransparent-vault#8d36af1ca631568c2c00fa9934a3ded28787c89e" }
+version = "0.11.1.dev451+g3c619f8c8"
+source = { git = "https://github.com/sliwowitz/terok-shield?rev=feat%2Ftransparent-vault#3c619f8c88860a02beeeb2a36faaff103c1d4bc1" }
 dependencies = [
     { name = "pydantic" },
     { name = "pyyaml" },
