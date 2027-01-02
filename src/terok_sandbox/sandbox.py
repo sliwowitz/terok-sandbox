@@ -372,7 +372,10 @@ class RunSpec:
     """
 
     security_deny: tuple[str, ...] = ()
-    """Hosts denied directly at egress — shield's generated t20 tier.
+    """Hard security denies in shield's generated t20 tier."""
+
+    relay_only: tuple[str, ...] = ()
+    """Hosts denied directly at egress, distinct from unconditional denies.
 
     Executor's roster projection: the relayed provider endpoints the agent
     must reach only through the loopback vault.  Empty (the default) for
@@ -588,6 +591,7 @@ class Sandbox:
         runtime: str | None = None,
         loopback_ports: tuple[int, ...] = (),
         security_deny: tuple[str, ...] = (),
+        relay_only: tuple[str, ...] = (),
         provider_allow: tuple[str, ...] = (),
         project_allow: tuple[str, ...] = (),
         override: tuple[str, ...] = (),
@@ -616,6 +620,7 @@ class Sandbox:
         ).pre_start(
             container,
             security_deny=security_deny,
+            relay_only=relay_only,
             provider_allow=provider_allow,
             project_allow=project_allow,
             override=override,
@@ -628,6 +633,7 @@ class Sandbox:
         *,
         runtime: str | None = None,
         security_deny: tuple[str, ...] = (),
+        relay_only: tuple[str, ...] = (),
         provider_allow: tuple[str, ...] = (),
         project_allow: tuple[str, ...] = (),
         override: tuple[str, ...] = (),
@@ -651,6 +657,7 @@ class Sandbox:
         ).refresh(
             container,
             security_deny=security_deny,
+            relay_only=relay_only,
             provider_allow=provider_allow,
             project_allow=project_allow,
             override=override,
@@ -663,6 +670,7 @@ class Sandbox:
         *,
         runtime: str | None = None,
         security_deny: tuple[str, ...] = (),
+        relay_only: tuple[str, ...] = (),
         provider_allow: tuple[str, ...] = (),
         project_allow: tuple[str, ...] = (),
         override: tuple[str, ...] = (),
@@ -685,6 +693,7 @@ class Sandbox:
         ).reload(
             container,
             security_deny=security_deny,
+            relay_only=relay_only,
             provider_allow=provider_allow,
             project_allow=project_allow,
             override=override,
@@ -804,6 +813,7 @@ class Sandbox:
                     runtime=spec.runtime,
                     loopback_ports=spec.loopback_ports,
                     security_deny=spec.security_deny,
+                    relay_only=spec.relay_only,
                     provider_allow=spec.provider_allow,
                     project_allow=spec.project_allow,
                     override=spec.override,

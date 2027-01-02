@@ -258,6 +258,7 @@ class ShieldManager:
         container: str,
         *,
         security_deny: tuple[str, ...] = (),
+        relay_only: tuple[str, ...] = (),
         provider_allow: tuple[str, ...] = (),
         project_allow: tuple[str, ...] = (),
         override: tuple[str, ...] = (),
@@ -266,7 +267,7 @@ class ShieldManager:
 
         The four tier arguments are the orchestrator's generated policy tiers,
         which shield writes into the bundle so this layer only carries the data:
-        *security_deny* → t20 (deny direct-to-vault-host), *provider_allow* → t30
+        *security_deny* + *relay_only* → t20, *provider_allow* → t30
         (provider egress), *project_allow* → t40 (git remote + custom, merged
         with the composed profiles), *override* → t10 (break-glass allow above
         the deny).  Shield owns each tier outright: an empty tuple (the
@@ -285,6 +286,7 @@ class ShieldManager:
         return self.shield.pre_start(
             container,
             security_deny=security_deny,
+            relay_only=relay_only,
             provider_allow=provider_allow,
             project_allow=project_allow,
             override=override,
@@ -295,6 +297,7 @@ class ShieldManager:
         container: str,
         *,
         security_deny: tuple[str, ...] = (),
+        relay_only: tuple[str, ...] = (),
         provider_allow: tuple[str, ...] = (),
         project_allow: tuple[str, ...] = (),
         override: tuple[str, ...] = (),
@@ -315,6 +318,7 @@ class ShieldManager:
         self.shield.refresh(
             container,
             security_deny=security_deny,
+            relay_only=relay_only,
             provider_allow=provider_allow,
             project_allow=project_allow,
             override=override,
@@ -325,6 +329,7 @@ class ShieldManager:
         container: str,
         *,
         security_deny: tuple[str, ...] = (),
+        relay_only: tuple[str, ...] = (),
         provider_allow: tuple[str, ...] = (),
         project_allow: tuple[str, ...] = (),
         override: tuple[str, ...] = (),
@@ -361,6 +366,7 @@ class ShieldManager:
         return self.shield.reload(
             container,
             security_deny=security_deny,
+            relay_only=relay_only,
             provider_allow=provider_allow,
             project_allow=project_allow,
             override=override,

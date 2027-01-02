@@ -249,12 +249,14 @@ class TestRunSpec:
     def test_egress_projection_carries_through(self) -> None:
         """Every generated tier survives the frozen dataclass round-trip."""
         spec = _make_spec(
-            security_deny=("api.anthropic.com",),
+            security_deny=("blocked.example",),
+            relay_only=("api.anthropic.com",),
             provider_allow=("telemetry.example",),
             project_allow=("github.com",),
             override=("api.foo.com",),
         )
-        assert spec.security_deny == ("api.anthropic.com",)
+        assert spec.security_deny == ("blocked.example",)
+        assert spec.relay_only == ("api.anthropic.com",)
         assert spec.project_allow == ("github.com",)
         assert spec.override == ("api.foo.com",)
         assert spec.provider_allow == ("telemetry.example",)
@@ -372,7 +374,12 @@ class TestSandbox:
                 loopback_ports_override=None,
             )
             Mgr.return_value.pre_start.assert_called_once_with(
-                "ctr", security_deny=(), provider_allow=(), project_allow=(), override=()
+                "ctr",
+                security_deny=(),
+                relay_only=(),
+                provider_allow=(),
+                project_allow=(),
+                override=(),
             )
 
     def test_pre_start_args_threads_egress_projection(self) -> None:
@@ -383,14 +390,16 @@ class TestSandbox:
             s.pre_start_args(
                 "ctr",
                 MOCK_TASK_DIR,
-                security_deny=("api.anthropic.com", "api.openai.com"),
+                security_deny=("blocked.example",),
+                relay_only=("api.anthropic.com", "api.openai.com"),
                 provider_allow=("telemetry.example",),
                 project_allow=("github.com",),
                 override=("api.foo.com",),
             )
             Mgr.return_value.pre_start.assert_called_once_with(
                 "ctr",
-                security_deny=("api.anthropic.com", "api.openai.com"),
+                security_deny=("blocked.example",),
+                relay_only=("api.anthropic.com", "api.openai.com"),
                 provider_allow=("telemetry.example",),
                 project_allow=("github.com",),
                 override=("api.foo.com",),
@@ -406,7 +415,8 @@ class TestSandbox:
                 "ctr",
                 MOCK_TASK_DIR,
                 runtime="krun",
-                security_deny=("api.anthropic.com",),
+                security_deny=("blocked.example",),
+                relay_only=("api.anthropic.com",),
                 provider_allow=("telemetry.example",),
                 project_allow=("github.com",),
                 override=("api.foo.com",),
@@ -418,7 +428,8 @@ class TestSandbox:
             )
             Mgr.return_value.refresh.assert_called_once_with(
                 "ctr",
-                security_deny=("api.anthropic.com",),
+                security_deny=("blocked.example",),
+                relay_only=("api.anthropic.com",),
                 provider_allow=("telemetry.example",),
                 project_allow=("github.com",),
                 override=("api.foo.com",),
@@ -435,7 +446,8 @@ class TestSandbox:
                 "ctr",
                 MOCK_TASK_DIR,
                 runtime="krun",
-                security_deny=("api.anthropic.com",),
+                security_deny=("blocked.example",),
+                relay_only=("api.anthropic.com",),
                 provider_allow=("telemetry.example",),
                 project_allow=("github.com",),
                 override=("api.foo.com",),
@@ -448,7 +460,8 @@ class TestSandbox:
             )
             Mgr.return_value.reload.assert_called_once_with(
                 "ctr",
-                security_deny=("api.anthropic.com",),
+                security_deny=("blocked.example",),
+                relay_only=("api.anthropic.com",),
                 provider_allow=("telemetry.example",),
                 project_allow=("github.com",),
                 override=("api.foo.com",),
@@ -457,7 +470,8 @@ class TestSandbox:
     def test_build_cmd_threads_projection_from_runspec(self) -> None:
         """A RunSpec's egress projection reaches pre_start_args during command assembly."""
         spec = _make_spec(
-            security_deny=("api.anthropic.com",),
+            security_deny=("blocked.example",),
+            relay_only=("api.anthropic.com",),
             provider_allow=("telemetry.example",),
             project_allow=("github.com",),
             override=("api.foo.com",),
@@ -469,7 +483,8 @@ class TestSandbox:
         _, kwargs = psa.call_args
         # All four tiers, not just the roster-derived pair: dropping either
         # authored tier on the way to pre_start_args is the same defect.
-        assert kwargs["security_deny"] == ("api.anthropic.com",)
+        assert kwargs["security_deny"] == ("blocked.example",)
+        assert kwargs["relay_only"] == ("api.anthropic.com",)
         assert kwargs["provider_allow"] == ("telemetry.example",)
         assert kwargs["project_allow"] == ("github.com",)
         assert kwargs["override"] == ("api.foo.com",)
