@@ -1441,7 +1441,7 @@ class PodmanRuntime:
         pumps = _start_stdio_pumps(proc, stdin, stdout, stderr)
         try:
             return proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
+        except (subprocess.TimeoutExpired, KeyboardInterrupt, SystemExit):
             proc.terminate()
             try:
                 proc.wait(timeout=2)

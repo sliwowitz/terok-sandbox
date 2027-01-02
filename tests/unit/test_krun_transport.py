@@ -188,6 +188,23 @@ class TestTcpSSHTransportExec:
 class TestTcpSSHTransportExecStdio:
     """`exec_stdio` spawns a Popen and bridges stdio via the pump helpers."""
 
+    @pytest.mark.parametrize("interrupt", [KeyboardInterrupt(), SystemExit(143)])
+    def test_interruption_reaps_ssh_and_closes_streams(self, interrupt) -> None:
+        """Client termination cleans up the connection, not the retained task."""
+        proc = MagicMock()
+        proc.wait.side_effect = [interrupt, 0]
+        with (
+            patch("subprocess.Popen", return_value=proc),
+            patch("terok_sandbox.runtime.krun_transport._start_stdio_pumps", return_value=[]),
+        ):
+            with pytest.raises(type(interrupt)):
+                _make_transport().exec_stdio(
+                    _StubContainer("ctr"), ["agent"], stdin=io.BytesIO(), stdout=io.BytesIO()
+                )
+        proc.terminate.assert_called_once()
+        proc.kill.assert_not_called()
+        proc.stdin.close.assert_called_once()
+
     def test_env_is_prefixed_on_remote_side(self) -> None:
         """``env K=V`` prefix avoids dependence on guest's `AcceptEnv`."""
         with patch("subprocess.Popen") as popen:

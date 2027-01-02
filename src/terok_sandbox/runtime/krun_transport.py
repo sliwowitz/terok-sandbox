@@ -65,7 +65,7 @@ from typing import BinaryIO
 from terok_util import require_host_tool
 
 from ._capture import run_captured
-from .podman import _start_stdio_pumps
+from .podman import _close_proc_streams, _start_stdio_pumps
 from .protocol import EXEC_OUTPUT_LIMIT, Container, ExecResult
 
 # ── Public defaults ─────────────────────────────────────────────────────────
@@ -213,10 +213,10 @@ class TcpSSHTransport:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE if stderr is not None else subprocess.DEVNULL,
         )
-        _start_stdio_pumps(proc, stdin, stdout, stderr)
+        pumps = _start_stdio_pumps(proc, stdin, stdout, stderr)
         try:
             return proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
+        except (subprocess.TimeoutExpired, KeyboardInterrupt, SystemExit):
             proc.terminate()
             try:
                 proc.wait(timeout=2)
@@ -224,6 +224,10 @@ class TcpSSHTransport:
                 proc.kill()
                 proc.wait()
             raise
+        finally:
+            for pump in pumps:
+                pump.join(timeout=1)
+            _close_proc_streams(proc)
 
     def login_command(
         self,

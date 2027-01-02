@@ -308,6 +308,17 @@ class TestPodmanRuntimeExecStdio:
     def container(self, runtime: PodmanRuntime) -> PodmanContainer:
         return PodmanContainer("c-test", runtime=runtime)
 
+    @pytest.mark.parametrize("interrupt", [KeyboardInterrupt(), SystemExit(143)])
+    def test_interruption_reaps_only_exec_child(self, runtime, container, proc, interrupt) -> None:
+        """Cancelling a client connection reaps its child without stopping the task."""
+        proc.wait.side_effect = [interrupt, 0]
+        with patch("terok_sandbox.runtime.podman.subprocess.Popen", return_value=proc):
+            with pytest.raises(type(interrupt)):
+                runtime.exec_stdio(container, ["agent"], stdin=io.BytesIO(), stdout=io.BytesIO())
+        proc.terminate.assert_called_once()
+        proc.kill.assert_not_called()
+        assert proc.wait.call_count == 2
+
     @pytest.fixture
     def proc(self) -> MagicMock:
         """Popen mock with stdio attrs the pump-spawn code reads.
