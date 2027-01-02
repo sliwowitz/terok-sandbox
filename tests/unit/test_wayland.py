@@ -19,6 +19,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from terok_util import GuestIdentity
 
 from terok_sandbox import (
     LifecycleHooks,
@@ -274,7 +275,7 @@ def test_a_wired_desktop_overrides_inherited_addresses_and_keeps_the_rest(
     spec = replace(
         _spec(tmp_path, mode),
         env={"DISPLAY": ":0", "WAYLAND_DISPLAY": "host-0", "XDG_RUNTIME_DIR": "/host", "KEEP": "1"},
-        extra_args=("--user", "1234:5678"),
+        guest=GuestIdentity(uid=1234, gid=5678),
     )
     session = WaylandSession(mode, desktop_socket, tmp_path / "wl-mitm")
     command = _launch(sandbox, spec, session)
@@ -282,6 +283,13 @@ def test_a_wired_desktop_overrides_inherited_addresses_and_keeps_the_rest(
         f"WAYLAND_DISPLAY={CONTAINER_WAYLAND_SOCKET}",
         f"XDG_RUNTIME_DIR={CONTAINER_USER_RUNTIME_DIR}",
         "KEEP=1",
+        "HOME=/home/dev",
+        "USER=dev",
+        "LOGNAME=dev",
+        "TEROK_GUEST_USER=dev",
+        "TEROK_GUEST_HOME=/home/dev",
+        "TEROK_GUEST_UID=1234",
+        "TEROK_GUEST_GID=5678",
     }
     assert command[command.index("--user") + 1] == "1234:5678"
     assert spec.env["XDG_RUNTIME_DIR"] == "/host"

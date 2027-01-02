@@ -93,11 +93,13 @@ class TestLoginCommand:
 
         assert result == [str(MOCK_HOST_BIN / "podman"), "exec", "-it", "proj-cli-1", "bash"]
 
-    def test_no_subprocess_call(self) -> None:
-        """login_command is pure — it never touches subprocess."""
+    def test_inspects_identity_without_starting_a_session(self) -> None:
+        """Resolve launch identity, but leave executing the login argv to the caller."""
         with patch("terok_sandbox.runtime.podman.subprocess.run") as mock_run:
+            mock_run.return_value = subprocess.CompletedProcess([], 0, stdout="[]")
             PodmanRuntime().container("c1").login_command()
-            mock_run.assert_not_called()
+            assert mock_run.call_count == 1
+            assert mock_run.call_args.args[0][1] == "inspect"
 
 
 class TestContainerStart:
