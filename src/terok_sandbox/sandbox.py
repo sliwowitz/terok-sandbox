@@ -17,12 +17,14 @@ import shlex
 import subprocess  # nosec B404 - container exec for ready-marker probing - container exec for ready-marker probing
 import sys
 import tarfile
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, BinaryIO
 
 from terok_util import (
+    GuestIdentity,
     podman_hosts_file_args,
     podman_userns_args,
     require_host_tool,
@@ -193,11 +195,15 @@ class Sharing:
     SHARED = "shared"
     """Shared across multiple containers (e.g. agent auth/config directories)."""
 
+    NONE = "none"
+    """Leave host SELinux labels untouched (operator-selected bind mounts)."""
+
 
 # SELinux relabel mapping — Podman-specific, kept in the sandbox layer.
 _SHARING_TO_RELABEL: dict[str, str] = {
     Sharing.SHARED: "z",
     Sharing.PRIVATE: "Z",
+    Sharing.NONE: "",
 }
 
 
@@ -223,7 +229,7 @@ class VolumeSpec:
     """Absolute path inside the container (e.g. ``"/workspace"``)."""
 
     sharing: str = Sharing.SHARED
-    """Sharing semantics: [`Sharing.PRIVATE`][terok_sandbox.sandbox.Sharing.PRIVATE] or [`Sharing.SHARED`][terok_sandbox.sandbox.Sharing.SHARED]."""
+    """Sharing/relabel policy; [`Sharing.NONE`][terok_sandbox.sandbox.Sharing.NONE] leaves labels unchanged."""
 
     read_only: bool = False
     """When True, mount the volume read-only inside the container.
@@ -250,8 +256,8 @@ class VolumeSpec:
             relabel = _SHARING_TO_RELABEL[self.sharing]
         except KeyError:
             raise ValueError(f"Unknown sharing mode: {self.sharing!r}") from None
-        opts = relabel + (",ro" if self.read_only else "")
-        return f"{self.host_path}:{self.container_path}:{opts}"
+        opts = ",".join(filter(None, (relabel, "ro" if self.read_only else "")))
+        return f"{self.host_path}:{self.container_path}" + (f":{opts}" if opts else "")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -276,6 +282,12 @@ class RunSpec:
 
     volumes: tuple[VolumeSpec, ...]
     """Host↔container directory bindings (mounted or injected per *sealed*)."""
+
+    guest: GuestIdentity = GuestIdentity()
+    """Image-selected account for agent execution, state ownership and UID/GID mapping."""
+
+    bootstrap_root: bool = False
+    """Start as root for guest setup; the bootstrap must drop to *guest* before agent launch."""
 
     wayland: WaylandMode = WaylandMode.NONE
     """Optional desktop access; none by default, never an automatic raw fallback."""
@@ -764,7 +776,10 @@ class Sandbox:
             cmd.append("--rm")
         # Podman owns helper discovery, including configured non-FHS paths.
         cmd.append("--init")
-        cmd += podman_userns_args()
+        cmd += podman_userns_args(guest=spec.guest)
+        if any(arg == "--user" or arg.startswith(("--user=", "-u")) for arg in spec.extra_args):
+            raise ValueError("Use RunSpec.guest and bootstrap_root instead of a --user override")
+        cmd += ["--user", "0:0" if spec.bootstrap_root else f"{spec.guest.uid}:{spec.guest.gid}"]
 
         # ``--runtime`` must come before the image to be honoured; emit
         # it right after the verb to keep the rest of the assembly order
@@ -840,7 +855,18 @@ class Sandbox:
                 continue
             cmd += ["-v", vol.to_mount_arg()]
 
-        for k, v in spec.env.items():
+        guest_env = {
+            "HOME": spec.guest.home,
+            "USER": spec.guest.name,
+            "LOGNAME": spec.guest.name,
+            "TEROK_GUEST_USER": spec.guest.name,
+            "TEROK_GUEST_HOME": spec.guest.home,
+            "TEROK_GUEST_UID": str(spec.guest.uid),
+            "TEROK_GUEST_GID": str(spec.guest.gid),
+        }
+        if any(spec.env[key] != value for key, value in guest_env.items() if key in spec.env):
+            raise ValueError("Guest identity environment must agree with RunSpec.guest")
+        for k, v in (spec.env | guest_env).items():
             cmd += ["-e", f"{k}={v}"]
 
         cmd += ["--name", spec.container_name]
@@ -851,12 +877,19 @@ class Sandbox:
         return cmd
 
     def _exec_podman(
-        self, cmd: list[str], *, input: bytes | None = None, init_fallback: bool = False
+        self,
+        cmd: list[str],
+        *,
+        input: bytes | None = None,
+        stdin: BinaryIO | None = None,
+        init_fallback: bool = False,
     ) -> None:
         """Run a podman command, translating failures to SystemExit."""
         kwargs: dict = {"check": True, "capture_output": True}
         if input is not None:
             kwargs["input"] = input
+        if stdin is not None:
+            kwargs["stdin"] = stdin
         try:
             kwargs["executable"] = require_host_tool("podman")
             try:
@@ -900,33 +933,36 @@ class Sandbox:
         """
         require_setup(check_setup(self._cfg, live=True))
         if spec.sealed:
+            for volume in spec.volumes:
+                target = PurePosixPath(volume.container_path)
+                if not volume.live and any(
+                    parent.live and target.is_relative_to(parent.container_path)
+                    for parent in spec.volumes
+                ):
+                    raise ValueError(f"Cannot privately copy {target} beneath a live host mount")
             self.create(spec, hooks=hooks)
             # ``live`` volumes are bind-mounted (handled by _build_cmd);
             # only the rest get copied in here.
             present = tuple(v for v in spec.volumes if not v.live and v.host_path.exists())
-            directories = sorted(
-                (v for v in present if v.host_path.is_dir()),
-                key=lambda v: len(PurePosixPath(v.container_path).parts),
+            effective = tuple(
+                sorted(present, key=lambda v: len(PurePosixPath(v.container_path).parts))
             )
-
-            def _already_copied(volume: VolumeSpec) -> bool:
-                """Skip only files supplied by the last directory copy at their target."""
-                target = PurePosixPath(volume.container_path)
-                for directory in reversed(directories):
-                    parent = PurePosixPath(directory.container_path)
-                    if target.is_relative_to(parent):
-                        source = directory.host_path / target.relative_to(parent)
-                        if source.exists():
-                            return source == volume.host_path
-                return False
-
-            effective = (
-                *directories,
-                *(v for v in present if not v.host_path.is_dir() and not _already_copied(v)),
-            )
-            self._ensure_parents(spec.container_name, effective)
+            self._ensure_parents(spec.container_name, effective, guest=spec.guest)
             for vol in effective:
-                self.copy_to(spec.container_name, vol.host_path, vol.container_path)
+                target = PurePosixPath(vol.container_path)
+                excluded = tuple(
+                    str(child.relative_to(target))
+                    for other in spec.volumes
+                    if (child := PurePosixPath(other.container_path)) != target
+                    and child.is_relative_to(target)
+                )
+                self.copy_to(
+                    spec.container_name,
+                    vol.host_path,
+                    vol.container_path,
+                    guest=spec.guest,
+                    exclude=excluded,
+                )
             self.start(spec.container_name, hooks=hooks)
             return
 
@@ -1044,7 +1080,13 @@ class Sandbox:
                 f"warning: supervision check errored for {container_name!r}: {exc}", file=sys.stderr
             )
 
-    def _ensure_parents(self, container_name: str, volumes: tuple[VolumeSpec, ...]) -> None:
+    def _ensure_parents(
+        self,
+        container_name: str,
+        volumes: tuple[VolumeSpec, ...],
+        *,
+        guest: GuestIdentity = RunSpec.guest,
+    ) -> None:
         """Create parent directories inside a stopped container.
 
         Bind mounts auto-create mount points; ``podman cp`` does not.
@@ -1074,18 +1116,60 @@ class Sandbox:
                 info = tarfile.TarInfo(name=d)
                 info.type = tarfile.DIRTYPE
                 info.mode = 0o755
-                info.uid = 1000
-                info.gid = 1000
+                info.uid = guest.uid
+                info.gid = guest.gid
                 tar.addfile(info)
 
         self._exec_podman(
-            ["podman", "cp", "-", f"{container_name}:/"],
+            ["podman", "cp", "--archive=false", "-", f"{container_name}:/"],
             input=buf.getvalue(),
         )
 
-    def copy_to(self, container_name: str, src: Path, dest: str) -> None:
-        """Copy a host path into a stopped container via the runtime."""
-        self._runtime.container(container_name).copy_in(src, dest)
+    def copy_to(
+        self,
+        container_name: str,
+        src: Path,
+        dest: str,
+        *,
+        guest: GuestIdentity | None = None,
+        exclude: tuple[str, ...] = (),
+    ) -> None:
+        """Copy into a stopped container, optionally assigning guest ownership.
+
+        Sealed injection sets *guest* and excludes relative child destinations
+        hidden by other bindings. Ownership comes from archive headers, never
+        the container's bootstrap user. Source symlinks are not dereferenced.
+        Without *guest*, retain the runtime's ordinary copy semantics.
+        """
+        if guest is None:
+            if exclude:
+                raise ValueError("Copy exclusions require an explicit guest identity")
+            self._runtime.container(container_name).copy_in(src, dest)
+            return
+        target = PurePosixPath(dest)
+        if not target.is_absolute() or ".." in target.parts:
+            raise ValueError("Copy destination must be an absolute guest path without traversal")
+        excluded = tuple(target / child for child in exclude)
+
+        def own_entry(info: tarfile.TarInfo) -> tarfile.TarInfo | None:
+            """Prune shadowed subtrees before reading their contents."""
+            path = PurePosixPath("/") / info.name
+            if any(
+                path.is_relative_to(child) or (info.issym() and child.is_relative_to(path))
+                for child in excluded
+            ):
+                return None
+            info.uid, info.gid = guest.uid, guest.gid
+            info.uname = info.gname = ""
+            return info
+
+        with tempfile.TemporaryFile() as archive:
+            with tarfile.open(fileobj=archive, mode="w") as tar:
+                tar.add(src, arcname=str(target).lstrip("/"), filter=own_entry)
+            archive.seek(0)
+            self._exec_podman(
+                ["podman", "cp", "--archive=false", "-", f"{container_name}:/"], stdin=archive
+            )
 
     # -- Runtime ------------------------------------------------------------
 

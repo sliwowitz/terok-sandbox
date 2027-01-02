@@ -62,7 +62,7 @@ from dataclasses import dataclass
 from pathlib import Path  # noqa: TC003 - used in dataclass field type
 from typing import BinaryIO
 
-from terok_util import require_host_tool
+from terok_util import GuestIdentity, require_host_tool
 
 from ._capture import run_captured
 from .podman import _close_proc_streams, _start_stdio_pumps
@@ -153,7 +153,7 @@ class TcpSSHTransport:
         *,
         identity_file: Path,
         endpoint_resolver: Callable[[Container], TcpEndpoint],
-        ssh_user: str = DEFAULT_SSH_USER,
+        ssh_user: str | None = None,
         ssh_binary: str = "ssh",
     ) -> None:
         self._identity_file = identity_file
@@ -179,7 +179,7 @@ class TcpSSHTransport:
         [`ContainerRuntime.exec`][terok_sandbox.runtime.protocol.ContainerRuntime.exec].
         """
         endpoint = self._resolver(container)
-        argv = [*self._ssh_argv(endpoint), "--", _remote_command(cmd)]
+        argv = [*self._ssh_argv(endpoint, container=container), "--", _remote_command(cmd)]
         return run_captured(argv, timeout=timeout, max_output_bytes=max_output_bytes)
 
     def exec_stdio(
@@ -205,7 +205,7 @@ class TcpSSHTransport:
         """
         endpoint = self._resolver(container)
         remote_str = _remote_command(cmd, env=env)
-        argv = [*self._ssh_argv(endpoint), "--", remote_str]
+        argv = [*self._ssh_argv(endpoint, container=container), "--", remote_str]
 
         proc = subprocess.Popen(  # noqa: S603 - argv built above  # nosec B603 - argv is built from fixed verbs + caller-controlled scope/container names
             argv,
@@ -252,11 +252,17 @@ class TcpSSHTransport:
         far side.
         """
         endpoint = self._resolver(container)
-        argv = self._ssh_argv(endpoint, interactive=True)
+        argv = self._ssh_argv(endpoint, container=container, interactive=True)
         remote = _remote_command(list(command)) if command else _at_workspace("bash -l")
         return [*argv, "--", remote]
 
-    def _ssh_argv(self, endpoint: TcpEndpoint, *, interactive: bool = False) -> list[str]:
+    def _ssh_argv(
+        self,
+        endpoint: TcpEndpoint,
+        *,
+        container: Container | None = None,
+        interactive: bool = False,
+    ) -> list[str]:
         """Build the ssh argv up to (but not including) the remote command.
 
         *interactive* swaps ``BatchMode=yes`` for ``-tt`` (force-allocate
@@ -265,6 +271,12 @@ class TcpSSHTransport:
         of prompting.
         """
         pty_flags = ["-tt"] if interactive else ["-o", "BatchMode=yes"]
+        user = self._user
+        if user is None:
+            user = (
+                container.env.get("TEROK_GUEST_USER") if container else None
+            ) or DEFAULT_SSH_USER
+        GuestIdentity(name=user)  # Validate the metadata before placing it in SSH's login token.
         return [
             require_host_tool("ssh") if self._ssh == "ssh" else self._ssh,
             "-p",
@@ -292,7 +304,7 @@ class TcpSSHTransport:
             "LogLevel=ERROR",
             # PTY/batch posture differs per call site (see *interactive*).
             *pty_flags,
-            f"{self._user}@{endpoint.host}",
+            f"{user}@{endpoint.host}",
         ]
 
 

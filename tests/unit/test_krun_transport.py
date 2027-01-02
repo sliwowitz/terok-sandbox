@@ -14,7 +14,7 @@ from __future__ import annotations
 import io
 import subprocess
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
 
@@ -28,10 +28,15 @@ from terok_sandbox.runtime.krun_transport import (
 
 
 class _StubContainer:
-    """Minimal container handle — only ``name`` is read."""
+    """Minimal container handle with creation-time environment."""
 
     def __init__(self, name: str) -> None:
         self.name = name
+
+    @property
+    def env(self) -> dict[str, str]:
+        """Older containers carry no recorded guest identity."""
+        return {}
 
 
 def _make_transport(*, port: int = 12345, host: str = "127.0.0.1") -> TcpSSHTransport:
@@ -145,6 +150,32 @@ class TestTcpSSHTransportArgv:
 
 class TestTcpSSHTransportExec:
     """`exec` quotes the remote command and captures its reply through the shared helper."""
+
+    def test_recorded_guest_user_replaces_the_default(self) -> None:
+        """A runtime shared by tasks picks each container's recorded guest account."""
+        container = _StubContainer("ctr")
+        with (
+            patch.object(
+                _StubContainer,
+                "env",
+                new_callable=PropertyMock,
+                return_value={"TEROK_GUEST_USER": "builder"},
+            ),
+            patch("terok_sandbox.runtime.krun_transport.run_captured") as capture,
+        ):
+            _make_transport().exec(container, ["true"])
+        assert "builder@127.0.0.1" in capture.call_args.args[0]
+
+    def test_explicit_management_user_wins(self) -> None:
+        """Root management does not silently become an agent login."""
+        transport = TcpSSHTransport(
+            identity_file=Path("/tmp/host.key"),
+            endpoint_resolver=lambda _container: TcpEndpoint(port=12345),
+            ssh_user="root",
+        )
+        with patch("terok_sandbox.runtime.krun_transport.run_captured") as capture:
+            transport.exec(_StubContainer("ctr"), ["true"])
+        assert "root@127.0.0.1" in capture.call_args.args[0]
 
     def test_exec_invokes_ssh_with_remote_command(self) -> None:
         with patch("terok_sandbox.runtime.krun_transport.run_captured") as capture:

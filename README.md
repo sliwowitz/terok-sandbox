@@ -88,6 +88,26 @@ from terok_sandbox import (
 The full export list lives in
 [`src/terok_sandbox/__init__.py`](src/terok_sandbox/__init__.py).
 
+### Guest identity and bindings
+
+`RunSpec.guest` accepts an immutable `terok_util.GuestIdentity` (login name,
+home, UID and primary GID). The default remains `dev` at `/home/dev`,
+1000:1000. Rootless launches map the host operator to those IDs independently;
+`bootstrap_root=True` starts setup as root without changing the agent account.
+Exec, stdio attachment and login use the identity recorded at creation, not the
+bootstrap user. SSH transport retains an explicit `ssh_user` override for management.
+
+`VolumeSpec(sharing=Sharing.NONE)` leaves host SELinux labels untouched. The
+existing shared/private defaults still request `z`/`Z` relabeling. Validate
+operator-selected destinations with `validate_host_mount_target`; callers also
+reserve their own task-input paths.
+
+Sealed copies retain guest UID/GID ownership even with root bootstrap. Nested
+bindings exclude their destinations from parent snapshots, including empty,
+missing and live children. A private copy beneath a live parent is rejected:
+copying there would modify the host tree, not create a private overlay. Sealed
+copies remain writable snapshots, not read-only mounts or synchronized profiles.
+
 ## CLI
 
 | Command | Purpose |

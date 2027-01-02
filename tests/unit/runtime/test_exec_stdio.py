@@ -305,8 +305,10 @@ class TestPodmanRuntimeExecStdio:
         return PodmanRuntime()
 
     @pytest.fixture
-    def container(self, runtime: PodmanRuntime) -> PodmanContainer:
-        return PodmanContainer("c-test", runtime=runtime)
+    def container(self, runtime: PodmanRuntime, monkeypatch: pytest.MonkeyPatch) -> PodmanContainer:
+        container = PodmanContainer("c-test", runtime=runtime)
+        monkeypatch.setattr(PodmanContainer, "env", property(lambda _self: {}))
+        return container
 
     @pytest.mark.parametrize("interrupt", [KeyboardInterrupt(), SystemExit(143)])
     def test_interruption_reaps_only_exec_child(self, runtime, container, proc, interrupt) -> None:

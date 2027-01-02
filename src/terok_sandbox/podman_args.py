@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import stat
 from collections.abc import Sequence
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 # Container-side mount point for the host runtime directory (socket mode).
 CONTAINER_RUNTIME_DIR = "/run/terok"
@@ -57,9 +57,10 @@ SANDBOX_MANAGED_FLAGS = frozenset(
         "--cap-add",
         "--cap-drop",
         "--userns",
+        "--user",
     }
 )
-_FLAG_ALIASES: dict[str, str] = {"--net": "--network"}
+_FLAG_ALIASES: dict[str, str] = {"--net": "--network", "-u": "--user"}
 
 # Container directories sandbox owns wholesale: a user mount on any of
 # them, or anywhere below, would shadow a socket or mount sandbox places there.
@@ -97,6 +98,9 @@ def reject_managed_flags(podman_args: list[str]) -> None:
     """
     conflicts: set[str] = set()
     for arg in podman_args:
+        if arg.startswith("-u") and not arg.startswith("--"):
+            conflicts.add("--user")
+            continue
         if not arg.startswith("--"):
             continue
         flag = arg.split("=", 1)[0]
@@ -130,6 +134,34 @@ def socket_bind_mount(source: Path, destination: str) -> str:
     return f"type=bind,source={source},destination={destination},readonly"
 
 
+def validate_host_mount_target(destination: str) -> None:
+    """Reject operator binds overlapping sandbox-owned guest paths.
+
+    Covering parents and descendants are conflicts too: a mount on ``/run``
+    hides the runtime socket tree just as surely as one on the tree itself.
+    Executor-owned task inputs are additional reservations the caller checks.
+
+    Raises:
+        ValueError: The destination is malformed or overlaps a managed path.
+    """
+    target = PurePosixPath(destination)
+    if (
+        not target.is_absolute()
+        or destination.startswith("//")
+        or ".." in target.parts
+        or str(target) != destination
+        or any(c in destination for c in ":\0\n\r")
+    ):
+        raise ValueError(
+            f"Host bind destination must be a normalized absolute path: {destination!r}"
+        )
+    if any(
+        target.is_relative_to(reserved) or PurePosixPath(reserved).is_relative_to(target)
+        for reserved in _MANAGED_VOLUME_TARGETS
+    ):
+        raise ValueError(f"Host bind destination is managed by terok-sandbox: {destination}")
+
+
 def reject_managed_volumes(podman_args: list[str]) -> None:
     """Reject ``-v host:target`` whose target overlaps a sandbox mount."""
     conflicts: set[str] = set()
@@ -146,11 +178,9 @@ def reject_managed_volumes(podman_args: list[str]) -> None:
         if len(parts) < 2:
             continue
         target = parts[1]
-        # Block exact matches plus any path under an owned subtree: a deeper
-        # user mount would still hide a freshly-bound supervisor socket.
-        if target in _MANAGED_VOLUME_TARGETS or target.startswith(
-            tuple(f"{subtree}/" for subtree in _MANAGED_SUBTREES)
-        ):
+        try:
+            validate_host_mount_target(target)
+        except ValueError:
             conflicts.add(target)
     if conflicts:
         raise SystemExit(

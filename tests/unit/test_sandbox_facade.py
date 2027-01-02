@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, call, patch
 
 import pytest
+from terok_util import GuestIdentity
 
 from terok_sandbox import BrokerContext, GpuConfigError, SandboxConfig
 from terok_sandbox.launch import PerContainerResources, write_sidecar
@@ -1236,7 +1237,9 @@ class TestSandboxSealed:
 
         mock_create.assert_called_once()
         mock_ensure.assert_called_once()
-        mock_copy.assert_called_once_with("test-ctr", host_dir, "/home/dev/.terok")
+        mock_copy.assert_called_once_with(
+            "test-ctr", host_dir, "/home/dev/.terok", guest=spec.guest, exclude=()
+        )
         mock_start.assert_called_once()
 
     def test_sealed_run_skips_missing_host_dirs(self, tmp_path: Path) -> None:
@@ -1277,7 +1280,7 @@ class TestSandboxSealed:
         volumes = (overlay, directory) if overlay_first else (directory, overlay)
         container_root = tmp_path / "container"
 
-        def copy_to(_container: str, source: Path, destination: str) -> None:
+        def copy_to(_container: str, source: Path, destination: str, **_kwargs) -> None:
             """Model Podman's directory merge and regular-file replacement semantics."""
             target = container_root / destination.lstrip("/")
             if source.is_dir():
@@ -1294,8 +1297,14 @@ class TestSandboxSealed:
             Sandbox().run(_make_spec(sealed=True, volumes=volumes))
 
         assert mock_copy.call_args_list == [
-            call("test-ctr", shared, directory.container_path),
-            call("test-ctr", task_file, overlay.container_path),
+            call(
+                "test-ctr",
+                shared,
+                directory.container_path,
+                guest=GuestIdentity(),
+                exclude=("AGENTS.md",),
+            ),
+            call("test-ctr", task_file, overlay.container_path, guest=GuestIdentity(), exclude=()),
         ]
         injected = container_root / overlay.container_path.lstrip("/")
         assert injected.read_text() == "Task instructions"
@@ -1305,10 +1314,10 @@ class TestSandboxSealed:
             assert not native.exists()
 
     @pytest.mark.parametrize("nested_file_exists", [False, True])
-    def test_only_redundant_file_overlays_are_skipped(
+    def test_nested_files_are_copied_after_their_excluded_parents(
         self, tmp_path: Path, nested_file_exists: bool
     ) -> None:
-        """A deeper directory can replace a file that an outer directory already supplied."""
+        """Every child binding supplies its own content; the parent never supplies it."""
         outer = tmp_path / "outer"
         (outer / "nested").mkdir(parents=True)
         source = outer / "nested" / "credentials"
@@ -1332,11 +1341,22 @@ class TestSandboxSealed:
             Sandbox().run(_make_spec(sealed=True, volumes=(overlay, nested_volume, outer_volume)))
 
         expected = [
-            call("test-ctr", outer, outer_volume.container_path),
-            call("test-ctr", nested, nested_volume.container_path),
+            call(
+                "test-ctr",
+                outer,
+                outer_volume.container_path,
+                guest=GuestIdentity(),
+                exclude=("nested/credentials", "nested"),
+            ),
+            call(
+                "test-ctr",
+                nested,
+                nested_volume.container_path,
+                guest=GuestIdentity(),
+                exclude=("credentials",),
+            ),
+            call("test-ctr", source, overlay.container_path, guest=GuestIdentity(), exclude=()),
         ]
-        if nested_file_exists:
-            expected.append(call("test-ctr", source, overlay.container_path))
         assert mock_copy.call_args_list == expected
 
     def test_ensure_parents_creates_directory_tree(self, tmp_path: Path) -> None:
@@ -1362,7 +1382,7 @@ class TestSandboxSealed:
 
         mock_exec.assert_called_once()
         cmd = mock_exec.call_args[0][0]
-        assert cmd == ["podman", "cp", "-", "ctr:/"]
+        assert cmd == ["podman", "cp", "--archive=false", "-", "ctr:/"]
 
         # Verify the tar payload contains expected directories
         tar_bytes = mock_exec.call_args[1]["input"]

@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, NoReturn
 
-from terok_util import require_host_tool, sanitize_log_text, sanitize_tty
+from terok_util import GuestIdentity, require_host_tool, sanitize_log_text, sanitize_tty
 
 from .._util import log_debug, log_warning
 from ._capture import run_captured
@@ -51,6 +51,23 @@ from .storage_diagnostics import storage_permission_diagnostics
 
 _SENSITIVE_KEY_RE = re.compile(r"(?i)(KEY|TOKEN|SECRET|API|PASSWORD|PRIVATE)")
 _ALWAYS_REDACT_KEYS = frozenset({"CODE_REPO", "CLONE_FROM", "GATE_REMOTE_URL"})
+
+
+def _guest_exec_args(container: Container) -> list[str]:
+    """Attach as the recorded agent account, never the setup process's root user."""
+    env = container.env
+    if not any(key in env for key in ("TEROK_GUEST_UID", "TEROK_GUEST_GID")):
+        return []
+    try:
+        guest = GuestIdentity(
+            name=env["TEROK_GUEST_USER"],
+            home=env["TEROK_GUEST_HOME"],
+            uid=int(env["TEROK_GUEST_UID"]),
+            gid=int(env["TEROK_GUEST_GID"]),
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid recorded guest identity for {container.name}") from exc
+    return ["--user", f"{guest.uid}:{guest.gid}"]
 
 
 def redact_env_args(cmd: list[str]) -> list[str]:
@@ -714,6 +731,7 @@ class PodmanContainer:
             require_host_tool("podman"),
             "exec",
             "-it",
+            *_guest_exec_args(self),
             self.name,
             *(command or _DEFAULT_LOGIN_COMMAND),
         ]
@@ -1390,7 +1408,7 @@ class PodmanRuntime:
             f"argc={len(cmd)}, timeout={timeout})"
         )
         return run_captured(
-            ["podman", "exec", container.name, *cmd],
+            ["podman", "exec", *_guest_exec_args(container), container.name, *cmd],
             executable=require_host_tool("podman"),
             timeout=timeout,
             max_output_bytes=max_output_bytes,
@@ -1425,7 +1443,7 @@ class PodmanRuntime:
             f"PodmanRuntime.exec_stdio({container.name}, cmd[0]={cmd[0]!r}, "
             f"argc={len(cmd)}, timeout={timeout})"
         )
-        argv = ["podman", "exec", "-i"]
+        argv = ["podman", "exec", "-i", *_guest_exec_args(container)]
         for k, v in (env or {}).items():
             argv += ["-e", f"{k}={v}"]
         argv += [container.name, *cmd]

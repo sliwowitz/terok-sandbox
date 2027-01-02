@@ -183,6 +183,7 @@ _LAZY: dict[str, str] = {
     "reject_managed_flags": "podman_args:reject_managed_flags",
     "reject_managed_volumes": "podman_args:reject_managed_volumes",
     "validate_passthrough_args": "podman_args:validate_passthrough_args",
+    "validate_host_mount_target": "podman_args:validate_host_mount_target",
     "make_stray_sidecar_check": "launch:make_stray_sidecar_check",
     "remove_container_state": "launch:remove_container_state",
     "write_sidecar": "launch:write_sidecar",
@@ -403,6 +404,7 @@ if TYPE_CHECKING:
         SANDBOX_MANAGED_FLAGS,
         reject_managed_flags,
         reject_managed_volumes,
+        validate_host_mount_target,
         validate_passthrough_args,
     )
     from .port_registry import claim_port, release_port
@@ -509,6 +511,7 @@ __all__ = [
     "reject_managed_flags",
     "reject_managed_volumes",
     "validate_passthrough_args",
+    "validate_host_mount_target",
     "mint_gate_token",
     # Runtime + facade
     "ContainerRuntime",
