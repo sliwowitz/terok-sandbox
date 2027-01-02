@@ -374,6 +374,12 @@ class RunSpec:
     security_deny: tuple[str, ...] = ()
     """Hard security denies in shield's generated t20 tier."""
 
+    interception: str = "off"
+    """Opt-in transparent policy; native tasks have no interception."""
+
+    relay_hosts: tuple[str, ...] = ()
+    """Authorized API endpoints, including providers on shared domains."""
+
     relay_only: tuple[str, ...] = ()
     """Hosts denied directly at egress, distinct from unconditional denies.
 
@@ -592,6 +598,8 @@ class Sandbox:
         loopback_ports: tuple[int, ...] = (),
         security_deny: tuple[str, ...] = (),
         relay_only: tuple[str, ...] = (),
+        relay_hosts: tuple[str, ...] = (),
+        interception: str = "off",
         provider_allow: tuple[str, ...] = (),
         project_allow: tuple[str, ...] = (),
         override: tuple[str, ...] = (),
@@ -621,6 +629,8 @@ class Sandbox:
             container,
             security_deny=security_deny,
             relay_only=relay_only,
+            relay_hosts=relay_hosts,
+            interception=interception,
             provider_allow=provider_allow,
             project_allow=project_allow,
             override=override,
@@ -634,6 +644,8 @@ class Sandbox:
         runtime: str | None = None,
         security_deny: tuple[str, ...] = (),
         relay_only: tuple[str, ...] = (),
+        relay_hosts: tuple[str, ...] = (),
+        interception: str = "off",
         provider_allow: tuple[str, ...] = (),
         project_allow: tuple[str, ...] = (),
         override: tuple[str, ...] = (),
@@ -648,6 +660,10 @@ class Sandbox:
         frozen at creation (see
         [`ShieldManager.refresh`][terok_sandbox.ShieldManager.refresh]).
         """
+        self.mitm_preflight(container)
+        if interception != self._cfg.interception:
+            raise ValueError("Shield interception does not match task configuration")
+
         from .integrations.shield import ShieldManager, ShieldRuntime
 
         ShieldManager(
@@ -658,6 +674,8 @@ class Sandbox:
             container,
             security_deny=security_deny,
             relay_only=relay_only,
+            relay_hosts=relay_hosts,
+            interception=interception,
             provider_allow=provider_allow,
             project_allow=project_allow,
             override=override,
@@ -671,6 +689,8 @@ class Sandbox:
         runtime: str | None = None,
         security_deny: tuple[str, ...] = (),
         relay_only: tuple[str, ...] = (),
+        relay_hosts: tuple[str, ...] = (),
+        interception: str = "off",
         provider_allow: tuple[str, ...] = (),
         project_allow: tuple[str, ...] = (),
         override: tuple[str, ...] = (),
@@ -684,6 +704,10 @@ class Sandbox:
         returns that posture (see
         [`ShieldManager.reload`][terok_sandbox.ShieldManager.reload]).
         """
+        self.mitm_preflight(container)
+        if interception != self._cfg.interception:
+            raise ValueError("Shield interception does not match task configuration")
+
         from .integrations.shield import ShieldManager, ShieldRuntime
 
         return ShieldManager(
@@ -694,6 +718,8 @@ class Sandbox:
             container,
             security_deny=security_deny,
             relay_only=relay_only,
+            relay_hosts=relay_hosts,
+            interception=interception,
             provider_allow=provider_allow,
             project_allow=project_allow,
             override=override,
@@ -802,6 +828,10 @@ class Sandbox:
                 runtime=spec.runtime,
             )
 
+        if spec.interception != "off":
+            self._cfg.validate_interception(spec.runtime or "crun")
+            if spec.interception != self._cfg.interception:
+                raise ValueError("RunSpec interception does not match vault configuration")
         if self._cfg.shield_disabled:
             print("\n!! SHIELD DISABLED — egress firewall off (shield_disabled is set) !!\n")
             cmd += unshielded_network_args(self._cfg.gate_port)
@@ -814,6 +844,8 @@ class Sandbox:
                     loopback_ports=spec.loopback_ports,
                     security_deny=spec.security_deny,
                     relay_only=spec.relay_only,
+                    relay_hosts=spec.relay_hosts,
+                    interception=spec.interception,
                     provider_allow=spec.provider_allow,
                     project_allow=spec.project_allow,
                     override=spec.override,
@@ -850,7 +882,15 @@ class Sandbox:
                 continue
             cmd += ["-v", vol.to_mount_arg()]
 
-        for k, v in spec.env.items():
+        env = spec.env
+        if spec.interception != "off":
+            from .supervisor.trust import task_trust
+
+            bundle, trust = task_trust(self._cfg.mitm_dir(spec.container_name))
+            cmd += ["-v", VolumeSpec(bundle, trust["SSL_CERT_FILE"], read_only=True).to_mount_arg()]
+            env = env | trust
+
+        for k, v in env.items():
             cmd += ["-e", f"{k}={v}"]
 
         cmd += ["--name", spec.container_name]
@@ -998,6 +1038,28 @@ class Sandbox:
             hooks.post_start()
         self._verify_supervision(container_name)
         self._desktop.verify(container_name, hooks=hooks)
+
+    def mitm_preflight(self, container_name: str) -> None:
+        """Do not restart with stale trust, transport, or observation settings."""
+        from .supervisor.sidecar import load_sidecar
+
+        target = self._cfg.sidecar_path(container_name)
+        retained = load_sidecar(target) if target.exists() else None
+        if retained is None and target.exists():
+            raise ValueError("Unreadable supervisor sidecar; recreate the task container")
+        mode = retained.interception if retained else "off"
+        if mode != self._cfg.interception:
+            raise ValueError("Vault interception changed; recreate the task container")
+        if mode != "off" and retained:
+            self._cfg.validate_interception("crun")
+            if (
+                retained.ipc_mode != self._cfg.services_mode
+                or retained.mitm_observability != self._cfg.mitm_observability
+                or not (self._cfg.mitm_dir(container_name) / "mitmproxy-ca.pem").is_file()
+            ):
+                raise ValueError(
+                    "MITM configuration changed or missing; recreate the task container"
+                )
 
     def wayland_preflight(self, container_name: str) -> None:
         """Validate retained desktop access without stopping the task or rewriting state.

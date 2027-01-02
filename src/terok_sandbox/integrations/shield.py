@@ -45,6 +45,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from terok_shield import (
+    INTERCEPT_PORT as INTERCEPT_PORT,
+    RELAY_ADDRESS as RELAY_ADDRESS,
     AllowResult,
     DnsTier,  # noqa: F401 - re-exported
     EnvironmentCheck,  # noqa: F401 - re-exported
@@ -61,6 +63,8 @@ from terok_shield import (
     ShieldReading,
     ShieldRuntime,
     ShieldState,  # noqa: F401 - re-exported
+    allows_http as allows_http,
+    is_relay_host as is_relay_host,
     recorded_container_id,
     recorded_rotation_risk,
     validate_project_allow,  # noqa: F401 - re-exported; the rule a project allow obeys
@@ -259,6 +263,8 @@ class ShieldManager:
         *,
         security_deny: tuple[str, ...] = (),
         relay_only: tuple[str, ...] = (),
+        relay_hosts: tuple[str, ...] = (),
+        interception: str = "off",
         provider_allow: tuple[str, ...] = (),
         project_allow: tuple[str, ...] = (),
         override: tuple[str, ...] = (),
@@ -287,6 +293,8 @@ class ShieldManager:
             container,
             security_deny=security_deny,
             relay_only=relay_only,
+            relay_hosts=relay_hosts,
+            interception=interception,
             provider_allow=provider_allow,
             project_allow=project_allow,
             override=override,
@@ -298,6 +306,8 @@ class ShieldManager:
         *,
         security_deny: tuple[str, ...] = (),
         relay_only: tuple[str, ...] = (),
+        relay_hosts: tuple[str, ...] = (),
+        interception: str = "off",
         provider_allow: tuple[str, ...] = (),
         project_allow: tuple[str, ...] = (),
         override: tuple[str, ...] = (),
@@ -319,6 +329,8 @@ class ShieldManager:
             container,
             security_deny=security_deny,
             relay_only=relay_only,
+            relay_hosts=relay_hosts,
+            interception=interception,
             provider_allow=provider_allow,
             project_allow=project_allow,
             override=override,
@@ -330,6 +342,8 @@ class ShieldManager:
         *,
         security_deny: tuple[str, ...] = (),
         relay_only: tuple[str, ...] = (),
+        relay_hosts: tuple[str, ...] = (),
+        interception: str = "off",
         provider_allow: tuple[str, ...] = (),
         project_allow: tuple[str, ...] = (),
         override: tuple[str, ...] = (),
@@ -367,6 +381,8 @@ class ShieldManager:
             container,
             security_deny=security_deny,
             relay_only=relay_only,
+            relay_hosts=relay_hosts,
+            interception=interception,
             provider_allow=provider_allow,
             project_allow=project_allow,
             override=override,

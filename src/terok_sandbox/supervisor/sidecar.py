@@ -63,7 +63,15 @@ _logger = logging.getLogger("terok-supervisor")
 #: wired, because every reader of that decision — the parent supervisor,
 #: the post-start check, the doctor — needs the vocabulary without
 #: needing the runners.
-SERVICE_NAMES: tuple[str, ...] = ("verdict", "clearance", "gate", "vault", "signer", "wayland")
+SERVICE_NAMES: tuple[str, ...] = (
+    "verdict",
+    "clearance",
+    "gate",
+    "vault",
+    "signer",
+    "wayland",
+    "mitm",
+)
 
 #: Services whose loss costs one opt-in feature, never the container's
 #: required plumbing.  Each has a health check of its own.
@@ -191,6 +199,10 @@ class SidecarConfig:
     _resolved_passphrase: str | None = field(default=None, repr=False, compare=False)
     """Ephemeral in-memory passphrase; never present in sidecar JSON."""
 
+    interception: str = "off"
+    mitm_observability: str = "off"
+    mitm_dir: Path | None = None
+    shield_dir: Path | None = None
     wayland: WaylandSession = field(default_factory=WaylandSession)
     """Optional desktop wiring, refreshed from the invoking session on every start."""
 
@@ -243,6 +255,8 @@ class SupervisorPaths:
         container_name: str,
         sidecar_path: Path,
         runtime_dir: Path,
+        *,
+        private_vault: bool = False,
     ) -> SupervisorPaths:
         """Build the per-container path bundle.
 
@@ -291,7 +305,11 @@ class SupervisorPaths:
         return cls(
             container_id=container_id,
             container_runtime_dir=container_runtime_dir,
-            vault_socket=container_runtime_dir / "vault" / "vault.sock",
+            vault_socket=(
+                runtime_dir / "relay" / container_name / "vault.sock"
+                if private_vault
+                else container_runtime_dir / "vault" / "vault.sock"
+            ),
             ssh_signer_socket=container_runtime_dir / "signer" / "ssh-agent.sock",
             gate_socket=container_runtime_dir / "gate" / "gate-server.sock",
             clearance_socket=clearance_root / "clearance" / short_id / "hub.sock",
@@ -328,6 +346,8 @@ def wired_services(cfg: SidecarConfig) -> tuple[str, ...]:
         unwired.add("gate")
     if cfg.clearance == "off":
         unwired |= _CLEARANCE_ARM
+    if cfg.interception == "off":
+        unwired.add("mitm")
     if not cfg.wayland.proxied:
         unwired.add("wayland")
     return tuple(name for name in SERVICE_NAMES if name not in unwired)
@@ -373,7 +393,21 @@ def _build_config(raw: dict, sidecar_path: Path) -> SidecarConfig:
     evaluate left-to-right, so the first failure
     wins, exactly as the old sequential guards did).
     """
+    scope = raw.get("interception", "off")
+    observation = raw.get("mitm_observability", "off")
+    if scope not in ("off", "providers", "all") or observation not in (
+        "off",
+        "metadata",
+        "capture",
+    ):
+        raise _BadSidecar
     return SidecarConfig(
+        interception=scope,
+        mitm_observability=observation,
+        mitm_dir=_required_absolute_path(raw, "mitm_dir", sidecar_path) if scope != "off" else None,
+        shield_dir=_required_absolute_path(raw, "shield_dir", sidecar_path)
+        if scope != "off"
+        else None,
         broker_context=_broker_context(raw),
         container_name=_safe_container_name(raw, sidecar_path),
         ipc_mode=_checked_ipc_mode(raw, sidecar_path),

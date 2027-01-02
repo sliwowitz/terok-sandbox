@@ -298,6 +298,8 @@ def test_pre_start_threads_egress_projection_into_shield() -> None:
             "ctr",
             security_deny=("blocked.example",),
             relay_only=("api.anthropic.com",),
+            relay_hosts=("api.anthropic.com",),
+            interception="off",
             provider_allow=("telemetry.example",),
             project_allow=("github.com",),
             override=("api.foo.com",),
@@ -307,6 +309,8 @@ def test_pre_start_threads_egress_projection_into_shield() -> None:
         "ctr",
         security_deny=("blocked.example",),
         relay_only=("api.anthropic.com",),
+        relay_hosts=("api.anthropic.com",),
+        interception="off",
         provider_allow=("telemetry.example",),
         project_allow=("github.com",),
         override=("api.foo.com",),
@@ -320,7 +324,14 @@ def test_pre_start_defaults_projection_to_empty() -> None:
     with patch.object(ShieldManager, "shield", new=mock_shield):
         manager.pre_start("ctr")
     mock_shield.pre_start.assert_called_once_with(
-        "ctr", security_deny=(), relay_only=(), provider_allow=(), project_allow=(), override=()
+        "ctr",
+        security_deny=(),
+        relay_only=(),
+        relay_hosts=(),
+        interception="off",
+        provider_allow=(),
+        project_allow=(),
+        override=(),
     )
 
 
@@ -333,6 +344,8 @@ def test_refresh_threads_tiers_into_shield() -> None:
             "ctr",
             security_deny=("blocked.example",),
             relay_only=("api.anthropic.com",),
+            relay_hosts=("api.anthropic.com",),
+            interception="off",
             provider_allow=("telemetry.example",),
             project_allow=("github.com",),
             override=("api.foo.com",),
@@ -341,6 +354,8 @@ def test_refresh_threads_tiers_into_shield() -> None:
         "ctr",
         security_deny=("blocked.example",),
         relay_only=("api.anthropic.com",),
+        relay_hosts=("api.anthropic.com",),
+        interception="off",
         provider_allow=("telemetry.example",),
         project_allow=("github.com",),
         override=("api.foo.com",),
@@ -366,6 +381,8 @@ def test_reload_threads_tiers_into_shield_and_returns_the_posture_kept() -> None
             "ctr",
             security_deny=("blocked.example",),
             relay_only=("api.anthropic.com",),
+            relay_hosts=("api.anthropic.com",),
+            interception="off",
             provider_allow=("telemetry.example",),
             project_allow=("github.com",),
             override=("api.foo.com",),
@@ -375,6 +392,8 @@ def test_reload_threads_tiers_into_shield_and_returns_the_posture_kept() -> None
         "ctr",
         security_deny=("blocked.example",),
         relay_only=("api.anthropic.com",),
+        relay_hosts=("api.anthropic.com",),
+        interception="off",
         provider_allow=("telemetry.example",),
         project_allow=("github.com",),
         override=("api.foo.com",),

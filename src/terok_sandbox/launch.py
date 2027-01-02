@@ -502,6 +502,8 @@ def write_sidecar(
     gate_token: str | None = None,
     gate_port: int | None = None,
     allow_debugger: bool = False,
+    interception: str = "off",
+    task_dir: Path | None = None,
 ) -> Path | None:
     """Persist the per-container sidecar config the supervisor reads.
 
@@ -599,6 +601,18 @@ def write_sidecar(
         # here and read back verbatim.
         "runtime_dir": str(cfg.runtime_dir),
     }
+    if interception != "off":
+        cfg.validate_interception("crun")
+        if interception != cfg.interception or task_dir is None:
+            raise ValueError("MITM requires matching task configuration and Shield state")
+        from .integrations.shield import ShieldManager
+
+        payload.update(
+            interception=interception,
+            mitm_dir=str(cfg.mitm_dir(container_name)),
+            mitm_observability=cfg.mitm_observability,
+            shield_dir=str(ShieldManager(task_dir, cfg).state_dir.absolute()),
+        )
     if cfg.services_mode == "tcp":
         payload["tcp_port"] = per_container.token_broker_port
         payload["ssh_signer_port"] = per_container.ssh_signer_port
@@ -659,6 +673,7 @@ def remove_container_state(container: str, *, cfg: SandboxConfig) -> None:
     """
     remove_sidecar(cfg.sidecar_path(container))
     shutil.rmtree(cfg.container_runtime_dir(container), ignore_errors=True)
+    shutil.rmtree(cfg.mitm_dir(container), ignore_errors=True)
 
 
 #: Minimum age before a sidecar with no matching container counts as a

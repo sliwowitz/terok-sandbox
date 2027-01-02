@@ -39,17 +39,14 @@ import contextlib
 import logging
 import os
 import shutil
+import socket
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 from terok_util import require_host_tool
 
 from .children import _install_signal_handlers
-from .launcher import finish_output, launch_child
+from .launcher import ChildHandle, finish_output, launch_child
 from .sidecar import SupervisorPaths, load_sidecar, wired_services
-
-if TYPE_CHECKING:
-    from .launcher import ChildHandle
 
 _logger = logging.getLogger("terok-supervisor")
 
@@ -132,7 +129,9 @@ async def run_supervisor(
 
     handles: list[ChildHandle] = []
     try:
-        handles = await _launch_children(services, container_id, sidecar_path)
+        handles = await _launch_children(
+            services, container_id, sidecar_path, container_pid, cfg.ipc_mode
+        )
         if not handles:
             _logger.error(
                 "supervisor: no child could be launched for %s — exiting so the wrapper retries",
@@ -147,12 +146,16 @@ async def run_supervisor(
         # failure included — so a half-bound socket directory can't
         # outlive the supervisor and confuse the next launch.
         shutil.rmtree(paths.container_runtime_dir, ignore_errors=True)
+        if cfg.interception != "off":
+            shutil.rmtree(cfg.runtime_dir / "relay" / cfg.container_name, ignore_errors=True)
 
 
 async def _launch_children(
     services: tuple[str, ...],
     container_id: str,
     sidecar_path: Path,
+    pid: int | None = None,
+    mode: str = "socket",
 ) -> list[ChildHandle]:
     """Spawn one child per service; a spawn failure costs only that service.
 
@@ -163,7 +166,20 @@ async def _launch_children(
     handles: list[ChildHandle] = []
     for service in services:
         try:
-            handles.append(await launch_child(service, container_id, sidecar_path))
+            if service != "mitm":
+                handles.append(await launch_child(service, container_id, sidecar_path))
+                continue
+
+            from ..integrations.shield import INTERCEPT_PORT
+            from .redirect import launch_redirect
+
+            proxy, task = socket.socketpair(type=socket.SOCK_SEQPACKET)
+            with proxy, task:
+                bridge = await launch_redirect(pid or 0, mode, INTERCEPT_PORT, task)
+                handles.append(ChildHandle("redirect", bridge))
+                handles.append(
+                    await launch_child(service, container_id, sidecar_path, stdin=proxy.fileno())
+                )
         except Exception:
             _logger.exception("failed to launch %s child — continuing without it", service)
     return handles

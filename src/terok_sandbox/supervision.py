@@ -190,6 +190,7 @@ def verify_supervision(
         container_name=container_name,
         sidecar_path=sidecar_path,
         runtime_dir=sidecar.runtime_dir,
+        private_vault=sidecar.interception != "off",
     )
     expected = _expected_endpoints(sidecar, paths)
     if not expected:

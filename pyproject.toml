@@ -50,6 +50,9 @@ dependencies = [
     "prompt-toolkit~=3.0",
 ]
 
+[project.optional-dependencies]
+mitm = ["mitmproxy~=12.3.2"]
+
 [project.urls]
 Homepage = "https://terok-ai.github.io/terok-sandbox/"
 Repository = "https://github.com/terok-ai/terok-sandbox"

@@ -251,6 +251,8 @@ class TestRunSpec:
         spec = _make_spec(
             security_deny=("blocked.example",),
             relay_only=("api.anthropic.com",),
+            relay_hosts=("api.anthropic.com",),
+            interception="off",
             provider_allow=("telemetry.example",),
             project_allow=("github.com",),
             override=("api.foo.com",),
@@ -377,6 +379,8 @@ class TestSandbox:
                 "ctr",
                 security_deny=(),
                 relay_only=(),
+                relay_hosts=(),
+                interception="off",
                 provider_allow=(),
                 project_allow=(),
                 override=(),
@@ -392,6 +396,8 @@ class TestSandbox:
                 MOCK_TASK_DIR,
                 security_deny=("blocked.example",),
                 relay_only=("api.anthropic.com", "api.openai.com"),
+                relay_hosts=("api.anthropic.com", "api.openai.com"),
+                interception="off",
                 provider_allow=("telemetry.example",),
                 project_allow=("github.com",),
                 override=("api.foo.com",),
@@ -400,6 +406,8 @@ class TestSandbox:
                 "ctr",
                 security_deny=("blocked.example",),
                 relay_only=("api.anthropic.com", "api.openai.com"),
+                relay_hosts=("api.anthropic.com", "api.openai.com"),
+                interception="off",
                 provider_allow=("telemetry.example",),
                 project_allow=("github.com",),
                 override=("api.foo.com",),
@@ -417,6 +425,8 @@ class TestSandbox:
                 runtime="krun",
                 security_deny=("blocked.example",),
                 relay_only=("api.anthropic.com",),
+                relay_hosts=("api.anthropic.com",),
+                interception="off",
                 provider_allow=("telemetry.example",),
                 project_allow=("github.com",),
                 override=("api.foo.com",),
@@ -430,6 +440,8 @@ class TestSandbox:
                 "ctr",
                 security_deny=("blocked.example",),
                 relay_only=("api.anthropic.com",),
+                relay_hosts=("api.anthropic.com",),
+                interception="off",
                 provider_allow=("telemetry.example",),
                 project_allow=("github.com",),
                 override=("api.foo.com",),
@@ -448,6 +460,8 @@ class TestSandbox:
                 runtime="krun",
                 security_deny=("blocked.example",),
                 relay_only=("api.anthropic.com",),
+                relay_hosts=("api.anthropic.com",),
+                interception="off",
                 provider_allow=("telemetry.example",),
                 project_allow=("github.com",),
                 override=("api.foo.com",),
@@ -462,6 +476,8 @@ class TestSandbox:
                 "ctr",
                 security_deny=("blocked.example",),
                 relay_only=("api.anthropic.com",),
+                relay_hosts=("api.anthropic.com",),
+                interception="off",
                 provider_allow=("telemetry.example",),
                 project_allow=("github.com",),
                 override=("api.foo.com",),
@@ -472,6 +488,8 @@ class TestSandbox:
         spec = _make_spec(
             security_deny=("blocked.example",),
             relay_only=("api.anthropic.com",),
+            relay_hosts=("api.anthropic.com",),
+            interception="off",
             provider_allow=("telemetry.example",),
             project_allow=("github.com",),
             override=("api.foo.com",),
@@ -1830,3 +1848,43 @@ class TestClearanceRefresh:
         with pytest.raises(ValueError, match="unsafe container name"):
             sandbox.clearance_refresh(name, clearance="off")
         assert not (tmp_path / "state").exists()
+
+
+def test_mitm_wiring_and_retained_settings(tmp_path: Path) -> None:
+    """Only trust crosses into the task; scope and key survive a restart, not teardown."""
+    pytest.importorskip("mitmproxy")
+    from terok_sandbox.launch import remove_container_state
+
+    cfg = dataclasses.replace(_tcp_cfg(tmp_path, "off"), experimental=True, vault_proxy="mitm")
+    spec = _make_spec(container_name="myc", task_dir=tmp_path, interception=cfg.interception)
+    sidecar_path = write_sidecar(
+        "myc",
+        cfg=cfg,
+        per_container=PerContainerResources(
+            container_runtime_dir=cfg.container_runtime_dir("myc"),
+            token_broker_port=FAKE_SERVICE_PORTS[0],
+            ssh_signer_port=FAKE_SERVICE_PORTS[1],
+            gate_port=None,
+        ),
+        broker_context=BrokerContext("proj", "7", "default"),
+        task_dir=tmp_path,
+        interception=cfg.interception,
+    )
+    assert sidecar_path
+    sidecar = load_sidecar(sidecar_path)
+    assert sidecar and "mitm" in wired_services(sidecar)
+    assert sidecar.shield_dir == tmp_path / "shield"
+    assert sidecar.mitm_dir == cfg.mitm_dir("myc")
+    sandbox = Sandbox(cfg)
+    with patch.object(Sandbox, "pre_start_args", return_value=[]) as prepare:
+        command = sandbox._build_cmd(spec)
+    assert prepare.call_args.kwargs["interception"] == "providers"
+    mounts = [arg for arg in command if str(sidecar.mitm_dir) in arg]
+    assert len(mounts) == 1 and "trust.pem:" in mounts[0] and mounts[0].endswith(",ro")
+    sandbox.mitm_preflight("myc")
+    with pytest.raises(ValueError, match="experimental"):
+        Sandbox(dataclasses.replace(cfg, experimental=False)).mitm_preflight("myc")
+    with pytest.raises(ValueError, match="recreate"):
+        Sandbox(dataclasses.replace(cfg, vault_proxy="native")).mitm_preflight("myc")
+    remove_container_state("myc", cfg=cfg)
+    assert not sidecar.mitm_dir.exists()

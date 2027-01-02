@@ -282,6 +282,7 @@ async def _run_vault(cfg: SidecarConfig, paths: SupervisorPaths, stop: asyncio.E
         bind=bind,
         routes_path=_routes_path(cfg),
         audit_path=credential_audit_log_path(cfg.db_path.parent),
+        transparent=cfg.interception != "off",
         runtime_dir=cfg.runtime_dir,
         passphrase=cfg._resolved_passphrase,
     )
@@ -290,6 +291,13 @@ async def _run_vault(cfg: SidecarConfig, paths: SupervisorPaths, stop: asyncio.E
         await stop.wait()
     finally:
         await vault.stop()
+
+
+async def _run_mitm(cfg: SidecarConfig, paths: SupervisorPaths, stop: asyncio.Event) -> None:
+    """Load the optional TLS engine only inside its own confined child."""
+    from .mitm import serve
+
+    await serve(cfg, paths, stop)
 
 
 async def _run_signer(cfg: SidecarConfig, paths: SupervisorPaths, stop: asyncio.Event) -> None:
@@ -340,6 +348,7 @@ _RUNNERS: dict[str, _Runner] = {
     "vault": _run_vault,
     "signer": _run_signer,
     "wayland": run_proxy,
+    "mitm": _run_mitm,
 }
 
 #: The service names, in launch order — consumed by the parent supervisor.
@@ -419,7 +428,11 @@ def run_child(service: str, container_id: str, sidecar_path: Path) -> int:
         return _EXIT_START_FAILED
 
     paths = SupervisorPaths.for_container(
-        container_id, cfg.container_name, sidecar_path, cfg.runtime_dir
+        container_id,
+        cfg.container_name,
+        sidecar_path,
+        cfg.runtime_dir,
+        private_vault=cfg.interception != "off",
     )
     _ensure_socket_dirs(service, paths)
     _ensure_policy_dirs(service, cfg)
@@ -549,6 +562,8 @@ def _readable_paths(service: str, cfg: SidecarConfig) -> tuple[Path, ...]:
     targets outside the system software roots.
     """
     readable: list[Path] = []
+    if service == "mitm" and cfg.shield_dir:
+        readable.append(cfg.shield_dir)
     if service == "vault":
         readable.append(_routes_path(cfg))
         if resolver := _resolver_config_target():
@@ -587,8 +602,11 @@ def _writable_paths(
         "vault": (paths.vault_socket,),
         "signer": (paths.ssh_signer_socket,),
         "wayland": (paths.wayland_socket,),
+        "mitm": (),
     }[service]
     writable = list(dict.fromkeys(socket.parent for socket in sockets))
+    if service == "mitm" and cfg.mitm_dir:
+        writable.append(cfg.mitm_dir)
 
     if service in {"vault", "signer"}:
         writable.append(cfg.db_path.parent)
@@ -632,6 +650,7 @@ def _ensure_socket_dirs(service: str, paths: SupervisorPaths) -> None:
         "vault": (paths.vault_socket,),
         "signer": (paths.ssh_signer_socket,),
         "wayland": (paths.wayland_socket,),
+        "mitm": (),
     }[service]
     for sock in sockets:
         sock.parent.mkdir(parents=True, exist_ok=True)

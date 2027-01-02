@@ -312,6 +312,12 @@ def _vault_section() -> RawVaultSection:
     """Return a validated ``RawVaultSection`` from the layered config."""
     from .config_schema import RawVaultSection
 
+    raw = read_config_top_level("vault")
+    if isinstance(raw, dict) and any(
+        k in raw for k in ("proxy", "mitm_scope", "mitm_observability")
+    ):
+        # Never silently change to native when an interception setting is invalid.
+        return RawVaultSection.model_validate(raw)
     return _validate_section(RawVaultSection, "vault")
 
 
@@ -557,6 +563,41 @@ class SandboxConfig:
     Defaults to ``run.hosts_file`` in the layered global config. Orchestrators
     pass the resolved project value explicitly to honor project overrides.
     """
+
+    vault_proxy: str = field(default_factory=lambda: _vault_section().proxy)
+    mitm_scope: str = field(default_factory=lambda: _vault_section().mitm_scope)
+    mitm_observability: str = field(default_factory=lambda: _vault_section().mitm_observability)
+
+    @property
+    def interception(self) -> str:
+        """Which transparent routes a task should install, if any."""
+        return "off" if self.vault_proxy == "native" else self.mitm_scope
+
+    def validate_interception(self, runtime: str) -> None:
+        """Refuse unsupported configurations before creating or replacing a task."""
+        if self.vault_proxy == "native":
+            return
+        if self.vault_proxy != "mitm" or self.mitm_scope not in ("providers", "all"):
+            raise ValueError("Invalid vault.proxy or vault.mitm_scope")
+        if self.mitm_observability not in ("off", "metadata", "capture"):
+            raise ValueError("Invalid vault.mitm_observability")
+        if not self.experimental:
+            raise ValueError("vault.proxy: mitm requires --experimental or experimental: true")
+        if (
+            self.shield_disabled
+            or runtime != "crun"
+            or _vault_section().bypass_no_secret_protection
+        ):
+            raise ValueError("vault.proxy: mitm requires crun, Shield and vault protection")
+        from importlib.util import find_spec
+
+        if find_spec("mitmproxy") is None:
+            raise ValueError("Install the mitm extra for vault.proxy: mitm")
+
+    def mitm_dir(self, container_name: str) -> Path:
+        """Private CA and opt-in diagnostics; never mount this directory."""
+        _validate_container_name(container_name)
+        return self.state_dir / "mitm" / container_name
 
     def with_resolved_ports(self) -> SandboxConfig:
         """Return a copy with TCP ports allocated via the shared port registry.

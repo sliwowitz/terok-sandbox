@@ -142,7 +142,7 @@ def _preset_stop() -> asyncio.Event:
 
 def test_service_names_include_optional_wayland() -> None:
     """The supervisor retains the existing order and adds the optional desktop service."""
-    assert SERVICE_NAMES == ("verdict", "clearance", "gate", "vault", "signer", "wayland")
+    assert SERVICE_NAMES == ("verdict", "clearance", "gate", "vault", "signer", "wayland", "mitm")
 
 
 def test_every_service_name_has_a_runner() -> None:

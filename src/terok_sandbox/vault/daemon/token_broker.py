@@ -313,6 +313,7 @@ _KEY_TOKEN_DB = web.AppKey("token_db", _TokenDB)
 _KEY_CONTEXT = web.AppKey("broker_context", BrokerContext)
 #: Whether the transport is private to the container, so that a marker is enough.
 _KEY_ACCEPT_MARKERS = web.AppKey("accept_markers", bool)
+_KEY_TRANSPARENT = web.AppKey("transparent", bool)
 #: Directory for the cross-supervisor refresh ``flock`` files.  Seeded
 #: from the ambient runtime dir in ``_build_app`` (standalone callers)
 #: and overridden by ``VaultProxy.start`` with the lock dir resolved
@@ -326,7 +327,7 @@ _KEY_LOCK_DIR = web.AppKey("refresh_lock_dir", Path)
 # Auth extraction helpers
 # ---------------------------------------------------------------------------
 
-_AUTH_HEADERS = ("authorization", "x-api-key", "private-token")
+AUTH_HEADERS = ("authorization", "x-api-key", "private-token")
 
 # Hop-by-hop headers per RFC 7230 §6.1 — a reverse proxy MUST NOT forward
 # these.  ``Connection`` may name additional hop-by-hop headers; those are
@@ -347,7 +348,7 @@ _HOP_BY_HOP_HEADERS = frozenset(
 
 def _extract_phantom_token(request: web.Request) -> str | None:
     """Extract a phantom token from Authorization or X-Api-Key headers."""
-    for header in _AUTH_HEADERS:
+    for header in AUTH_HEADERS:
         value = request.headers.get(header)
         if not value:
             continue
@@ -825,6 +826,18 @@ async def _forward_request(request: web.Request) -> web.StreamResponse:
     # the segment intact (query string is appended separately below).
     rest = request.rel_url.raw_path
 
+    upstream_base = _select_upstream(route, rest)
+    if request.app[_KEY_TRANSPARENT]:
+        origin = urlparse(upstream_base)
+        if (
+            origin.scheme != "https"
+            or origin.hostname != request.headers.get("Host")
+            or origin.port not in (None, 443)
+            or not _path_matches_prefix(rest, origin.path or "/")
+        ):
+            await _audit_request(request, token_info, 403, "authority_mismatch", started_at)
+            return web.Response(status=403, text="Credential not authorized for this origin")
+
     # 3. Load real credential
     cred = token_db.load_credential(token_info["credential_set"], provider)
     if cred is None:
@@ -839,7 +852,10 @@ async def _forward_request(request: web.Request) -> web.StreamResponse:
         await _audit_request(request, token_info, 502, "credential_misconfigured", started_at)
         return web.Response(status=502, text="Credential misconfigured")
 
-    upstream_base = _select_upstream(route, rest)
+    # Native clients supply a path relative to the configured endpoint.
+    # A transparent request already includes any configured base path.
+    if request.app[_KEY_TRANSPARENT]:
+        upstream_base = urlparse(upstream_base)._replace(path="").geturl()
     upstream_url = _build_upstream_url(upstream_base, rest, request.query_string)
     session: ClientSession = request.app[_KEY_PROXY_CLIENT]
     if request.headers.get("Upgrade", "").lower() == "websocket":
@@ -894,7 +910,7 @@ def _upstream_headers(
     # client listed in its Connection header) before forwarding upstream.
     dropped = {t.strip().lower() for t in request.headers.get("Connection", "").split(",")}
     dropped |= _HOP_BY_HOP_HEADERS
-    dropped |= set(_AUTH_HEADERS)
+    dropped |= set(AUTH_HEADERS)
     dropped.add("host")
     dropped.discard("")
     headers = {k: v for k, v in request.headers.items() if k.lower() not in dropped}
@@ -1166,6 +1182,7 @@ def _build_app(
     broker_context: BrokerContext,
     passphrase: str | None = None,
     accept_markers: bool = False,
+    transparent: bool = False,
 ) -> web.Application:
     """Construct the aiohttp application.
 
@@ -1188,7 +1205,8 @@ def _build_app(
     app[_KEY_ROUTES] = _RouteTable(routes_path)
     app[_KEY_TOKEN_DB] = _TokenDB(db_path, passphrase=passphrase)
     app[_KEY_CONTEXT] = broker_context
-    app[_KEY_ACCEPT_MARKERS] = accept_markers
+    app[_KEY_ACCEPT_MARKERS] = accept_markers and not transparent
+    app[_KEY_TRANSPARENT] = transparent
     # Default refresh-lock dir for standalone callers; VaultProxy.start
     # overrides this with the dir resolved from its injected runtime_dir.
     app[_KEY_LOCK_DIR] = _ambient_lock_dir()
@@ -1273,6 +1291,7 @@ class VaultProxy:
         audit_path: Path | None = None,
         runtime_dir: Path | None = None,
         passphrase: str | None = None,
+        transparent: bool = False,
     ) -> None:
         """Wire the proxy to the credential DB and a transport.
 
@@ -1294,6 +1313,7 @@ class VaultProxy:
         app construction never needs to re-read operator config or invoke a
         helper from inside the filesystem policy.
         """
+        self._transparent = transparent
         self._db_path = str(db_path)
         if not isinstance(broker_context, BrokerContext):
             raise ValueError("Missing broker context; recreate this task container")
@@ -1339,6 +1359,7 @@ class VaultProxy:
             passphrase=self._passphrase,
             broker_context=self._broker_context,
             accept_markers=isinstance(self._bind, UnixBind),
+            transparent=self._transparent,
         )
         self._refresh_lock_dir = self._compute_refresh_lock_dir()
         # The refresh loop reads the lock dir off the app, so pin the
@@ -1346,7 +1367,7 @@ class VaultProxy:
         # ambient-env default _build_app seeded.
         self._app[_KEY_LOCK_DIR] = self._refresh_lock_dir
 
-        self._runner = AppRunner(self._app, access_log=_logger)
+        self._runner = AppRunner(self._app, access_log=None if self._transparent else _logger)
         await self._runner.setup()
 
         if isinstance(self._bind, UnixBind):

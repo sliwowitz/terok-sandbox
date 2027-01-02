@@ -497,6 +497,7 @@ path = "terok_sandbox.supervisor.main"
 layer = "core"
 depends_on = [
     "terok_sandbox.supervisor.children",
+    "terok_sandbox.integrations.shield",
     "terok_sandbox.supervisor.launcher",
     "terok_sandbox.supervisor.sidecar",
 ]
@@ -509,6 +510,7 @@ path = "terok_sandbox.supervisor.children"
 layer = "core"
 depends_on = [
     "terok_sandbox.supervisor.wayland",
+    "terok_sandbox.supervisor.mitm",
     "terok_sandbox.supervisor.sidecar",
     "terok_sandbox.integrations.clearance",
     "terok_sandbox.vault.daemon.token_broker",
@@ -517,6 +519,21 @@ depends_on = [
     "terok_sandbox.gate.server",
     "terok_sandbox._util._selinux",
 ]
+
+[[modules]]
+path = "terok_sandbox.supervisor.redirect"
+layer = "foundation"
+depends_on = []
+
+[[modules]]
+path = "terok_sandbox.supervisor.trust"
+layer = "foundation"
+depends_on = []
+
+[[modules]]
+path = "terok_sandbox.supervisor.mitm"
+layer = "core"
+depends_on = ["terok_sandbox.integrations.shield", "terok_sandbox.vault.daemon.token_broker"]
 
 [[modules]]
 path = "terok_sandbox.supervisor.wayland"

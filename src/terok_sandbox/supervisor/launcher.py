@@ -67,7 +67,9 @@ class ChildHandle:
         return self.process.pid
 
 
-async def launch_child(service: str, container_id: str, sidecar_path: Path) -> ChildHandle:
+async def launch_child(
+    service: str, container_id: str, sidecar_path: Path, *, stdin: int | None = None
+) -> ChildHandle:
     """Fork+exec ``python -m terok_sandbox supervise-child <service> …``.
 
     The parent's one spawn primitive.  The child hardens itself and binds
@@ -76,6 +78,8 @@ async def launch_child(service: str, container_id: str, sidecar_path: Path) -> C
     is what the supervisor waits on and, at shutdown, signals.
     """
     options: dict[str, Any] = {}
+    if stdin is not None:
+        options["stdin"] = stdin
     env_overrides: dict[str, str] = {}
     with contextlib.ExitStack() as spawn:
         if service == "wayland":

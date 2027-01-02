@@ -427,6 +427,16 @@ class RawVaultSection(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    proxy: Literal["native", "mitm"] = "native"
+    mitm_scope: Literal["providers", "all"] = "providers"
+    mitm_observability: Literal["off", "metadata", "capture"] = "off"
+
+    @field_validator("mitm_observability", mode="before")
+    @classmethod
+    def _yaml_off(cls, value: object) -> object:
+        """YAML 1.1 readers interpret an unquoted off as false."""
+        return "off" if value is False else value
+
     bypass_no_secret_protection: bool = Field(
         default=False,
         description=(
